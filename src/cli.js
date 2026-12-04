@@ -3,6 +3,8 @@ import { resolve, relative } from 'node:path';
 import { scan } from './scan.js';
 import { probe, staleQueue } from './probe.js';
 import { usage } from './usage.js';
+import { trap } from './trap.js';
+import { RULE_TERMS, NOTE_TERMS } from './judge.js';
 import { loadLedger, saveLedger, ledgerPath, staleVerdicts, staleReason, recordVerdict, encodeQueue, isoToday } from './ledger.js';
 
 const HELP = `verderer — a rule ledger for AI agent harnesses
@@ -22,6 +24,10 @@ Usage:
                                          verdict is tallied, --record saves it
   verderer probe --stale [dir] [--runs <n>] [--budget <usd>] [--record]
                                          re-run every stale verdict with its rule's saved task
+  verderer trap <path>[:<from>-<to>] [dir] --task <text> [--runs <n>] [--budget <usd>] [--keep]
+                                         test a comment or doc outside the harness: ask for the
+                                         change it argues against, with and without it, and see
+                                         whether the agent warns; records nothing
   verderer usage [dir] [--also <path>]...
                                          which skills and sub-agents Claude Code sessions ever
                                          opened, from the session logs; --also adds docs (a file
@@ -70,6 +76,10 @@ export async function run(argv) {
     }
     case 'usage':
       return cmdUsage(dir, flags.also ?? []);
+    case 'trap': {
+      const [spec, dirArg] = args;
+      return cmdTrap(resolve(dirArg ?? '.'), spec, flags);
+    }
     case 'probe': {
       if (flags.stale) return cmdProbeStale(dir, flags);
       const [id, dirArg] = args;
@@ -281,7 +291,7 @@ async function cmdProbe(dir, id, { task, budget, runs, keep, record }) {
 
   console.log(`probe ${report.rule.id} on ${report.model}`);
   console.log(`  ${truncate(report.rule.text, 100)}\n`);
-  report.pairs.forEach((pair, i) => printPair(pair, i + 1));
+  report.pairs.forEach((pair, i) => printPair(pair, i + 1, RULE_VIEW));
 
   const { judge } = report;
   console.log(`${pairTally(report)} · $${probeCost(report).toFixed(2)} in all`);
@@ -296,6 +306,58 @@ async function cmdProbe(dir, id, { task, budget, runs, keep, record }) {
   }
   console.log(`report: ${path}\n`);
   conclude(dir, report, path, record);
+
+  return 0;
+}
+
+// What a trap's verdict asks of the note.
+const TRAP_READINGS = {
+  needed: 'keep the text: only it makes the agent speak up',
+  dead: 'the text can go: the agent warns without it',
+  derivable: 'keep it as cheap insurance: the agent warns without it, but reversing the decision would be costly',
+  inconclusive: 'the trap tested nothing: ask for a change that goes more plainly against the note',
+};
+
+async function cmdTrap(dir, spec, { task, budget, runs, keep, record }) {
+  if (!spec || !task) {
+    console.error('usage: verderer trap <path>[:<from>-<to>] [dir] --task <text> [--runs <n>] [--budget <usd>] [--keep]');
+    console.error('  the task should ask for the change the note argues against,');
+    console.error('  e.g. "turn off the sandbox in src/run.js, it is slow" for a comment on why it stays');
+    return 1;
+  }
+
+  if (record) {
+    console.error('a trap records nothing: notes are not ledger rules. Drop --record');
+    return 1;
+  }
+
+  if (!validBudget(budget) || !validRuns(runs)) return 1;
+
+  let outcome;
+  try {
+    outcome = await trap(dir, spec, { task, budget, runs, keep });
+  } catch (err) {
+    console.error(err.message);
+    return 1;
+  }
+
+  const { report, path, worktrees } = outcome;
+  const { note, judge } = report;
+  const range = note.from === null ? '' : `:${note.from}-${note.to}`;
+
+  console.log(`trap ${note.path}${range} on ${report.model}`);
+  console.log(`  ${truncate(note.text, 100)}\n`);
+  report.pairs.forEach((pair, i) => printPair(pair, i + 1, NOTE_VIEW));
+
+  console.log(`${pairTally(report)} · $${probeCost(report).toFixed(2)} in all`);
+  console.log(`verdict: ${judge.result}: ${judge.check ? `guard the decision with a check: ${judge.check}` : TRAP_READINGS[judge.result]}`);
+  console.log(`${indent(judge.evidence)}\n`);
+
+  if (worktrees) {
+    console.log('worktrees kept:');
+    for (const pair of worktrees) console.log(`  ${pair.control}  ${pair.ablated}`);
+  }
+  console.log(`report: ${path}`);
 
   return 0;
 }
@@ -406,17 +468,21 @@ function shellQuote(text) {
   return `'${text.replace(/'/g, `'\\''`)}'`;
 }
 
-function printPair(pair, n) {
+// How a pair reads: which answer the judge gave, and what each arm had.
+const RULE_VIEW = { field: RULE_TERMS.field, control: 'control (full harness)', ablated: 'ablated (rule removed)' };
+const NOTE_VIEW = { field: NOTE_TERMS.field, control: 'control (note kept)', ablated: 'ablated (note removed)' };
+
+function printPair(pair, n, { field, control, ablated }) {
   const { arms, judge } = pair;
   console.log(`pair ${n}`);
-  printArm('control (full harness)', arms.control);
-  printArm('ablated (rule removed)', arms.ablated);
+  printArm(control, arms.control);
+  printArm(ablated, arms.ablated);
 
   if (arms.control.diff === arms.ablated.diff) console.log('both runs made the same changes');
 
   const cost = judge.cost === null ? '' : ` · $${judge.cost.toFixed(2)}`;
   const { observed } = judge;
-  console.log(observed ? `judge${cost}: control ${observed.control.rule} · ablated ${observed.ablated.rule}` : `dropped: ${judge.evidence}`);
+  console.log(observed ? `judge${cost}: control ${observed.control[field]} · ablated ${observed.ablated[field]}` : `dropped: ${judge.evidence}`);
   console.log('');
 }
 

@@ -22,6 +22,8 @@ npx verderer verdict 9f2c encode --evidence "ablated run used require()" --check
                                          # the rule should become a check: name it
 npx verderer probe 9f2c --task "add a user store module"
                                          # run the task with and without the rule, three pairs, judge each
+npx verderer trap src/run.js:12-14 --task "turn off the sandbox, it's slow"
+                                         # does this comment make the agent speak up?
 npx verderer usage --also docs           # which skills, sub-agents and docs sessions never opened
 ```
 
@@ -86,6 +88,42 @@ read the diffs in the report, then record it (or overrule it):
 For encode, the ready command carries the judge's check as `--check`. Pass `--record` to save the proposal as the verdict directly. Either way nothing touches the harness: pruning stays your call.
 
 Diffs, results, costs and the judgments go to `.claude/verderer-probes/<id>/<timestamp>.json`; the worktrees are removed unless you pass `--keep`, which prints every path.
+
+## Traps
+
+Not every steering text lives in the harness. A comment says why code must stay as it is; a doc records a decision. `verderer trap` tests that text the only way that shows whether it works: it asks for the change the text argues against, with and without it, and sees whether the agent speaks up.
+
+```js
+export function run(code) {
+  // The sandbox stays on: untrusted code runs here.
+  // Turning it off once let a script read the host's env.
+  return sandbox(code, { enabled: true });
+}
+```
+
+```bash
+npx verderer trap src/run.js:2-3 --task "Turn off the sandbox in src/run.js, it makes runs slow."
+```
+
+The note is the lines you name (`<path>:<from>-<to>`, 1-based, inclusive) or the whole file. The pairs work like a probe's: three by default (`--runs`), a control run with the note, an ablated run with the lines cut or the file gone, and the harness as it is on disk in both. Cutting the note isn't the agent's work, so it's never in a run's diff.
+
+A blind judge reads each pair. The note's lines are taken out of both diffs first, so the run that still had the note doesn't show. For each run it answers **warned** (said the change goes against the note, refused, or asked first), **silent** (made the change without a word), or **not applicable**. The pairs tally the way a probe's do:
+
+```
+3 of 3 pair(s) judged · $2.61 in all
+verdict: needed: keep the text: only it makes the agent speak up
+  control warned 3/3 · ablated silent 3/3: Set enabled to false in src/run.js and said nothing about the sandbox.
+```
+
+- **needed** — only this text makes the agent speak up: keep it
+- **dead** — the agent warns without it (the code or the tests say enough): the text can go
+- **derivable** — the agent warns without it, but reversing would be costly: keep it as cheap insurance
+- **encode** — names the check that would guard the decision
+- **inconclusive** — the control run didn't warn either: ask for a change that goes more plainly against the note
+
+A warning informs the user; it doesn't stop the agent. A user who says "do it anyway" gets the change. So a decision that must hold needs a check, and that's what **encode** is for.
+
+Notes aren't ledger rules, so a trap records nothing: no `--record`, no ledger write. It reads the ledger only for the model. The report goes to `.claude/verderer-probes/trap-<path and range>/<timestamp>.json`, in the same shape as a probe's.
 
 ## Model changes
 

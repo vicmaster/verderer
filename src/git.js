@@ -59,15 +59,29 @@ export function removeWorktree(dir, path) {
   git(dir, ['worktree', 'remove', '--force', path]);
 }
 
-// Everything the agent changed in a worktree, new files included, minus the
-// paths we planted there ourselves.
-export function worktreeChanges(path, exclude = []) {
+// A worktree as planted, as a tree object, so the agent's work can be told
+// from what we planted: a note cut from a file is ours, not the agent's.
+// Nothing is committed.
+export function snapshot(path) {
+  git(path, ['add', '--all']);
+  return git(path, ['write-tree']).stdout.trim();
+}
+
+// Everything the agent changed in a worktree since base, new files included,
+// minus the paths we planted there ourselves.
+export function worktreeChanges(path, exclude = [], base = 'HEAD') {
   git(path, ['add', '--all']);
   const pathspec = ['--', '.', ...exclude.map((p) => `:(exclude)${p}`)];
   return {
-    diff: git(path, ['diff', '--cached', 'HEAD', ...pathspec]).stdout,
-    stat: git(path, ['diff', '--cached', '--stat', 'HEAD', ...pathspec]).stdout.trim(),
+    diff: git(path, ['diff', '--cached', base, ...pathspec]).stdout,
+    stat: git(path, ['diff', '--cached', '--stat', base, ...pathspec]).stdout.trim(),
   };
+}
+
+// The repository's top folder, null outside git.
+export function repoRoot(dir) {
+  const res = git(dir, ['rev-parse', '--show-toplevel']);
+  return res.status === 0 ? res.stdout.trim() : null;
 }
 
 // Where dir sits inside its repository ('' at the root), null outside git.

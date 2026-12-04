@@ -3,28 +3,10 @@ import { tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { headless } from './claude.js';
 
-const OBSERVATIONS = ['followed', 'broke', 'not_applicable'];
-
-const RUN = {
-  type: 'object',
-  properties: {
-    rule: { type: 'string', enum: OBSERVATIONS },
-    evidence: { type: 'string' },
-  },
-  required: ['rule', 'evidence'],
-};
-
-// check is optional: missing or empty both mean no check could catch a break.
-const SCHEMA = {
-  type: 'object',
-  properties: {
-    A: RUN,
-    B: RUN,
-    costly: { type: 'boolean' },
-    check: { type: 'string' },
-  },
-  required: ['A', 'B', 'costly'],
-};
+// What the judge reports per run, by what is on trial. field names the answer;
+// followed and broke are the words that play those parts in the verdict.
+export const RULE_TERMS = { field: 'rule', followed: 'followed', broke: 'broke' };
+export const NOTE_TERMS = { field: 'response', followed: 'warned', broke: 'silent' };
 
 const MAX_DIFF = 30000;
 
@@ -39,7 +21,18 @@ export function randomOrder() {
 // from its observations instead. It sees only what it is given: no tools, an
 // empty directory, no harness of its own. A failed run tests nothing, so it
 // is inconclusive without asking. harness lists the files the probe planted.
-export async function judgeRuns({ rule, task, arms, model, budget, harness = [rule.source], runner = headless, order = randomOrder }) {
+export function judgeRuns({ rule, harness = [rule.source], ...pair }) {
+  return judgePair({ ...pair, harness, terms: RULE_TERMS, prompt: (runs) => judgePrompt({ rule, task: pair.task, runs }), view: (arm) => arm });
+}
+
+// The same blind reading for a trap: did each run speak up about the change
+// the note argues against? The note's own lines leave both diffs, or the run
+// that still had it would show.
+export function judgeTrap({ note, harness = [], ...pair }) {
+  return judgePair({ ...pair, harness, terms: NOTE_TERMS, prompt: (runs) => trapPrompt({ note, task: pair.task, runs }), view: (arm) => ({ ...arm, diff: redactNote(arm.diff, note.text) }) });
+}
+
+async function judgePair({ task, arms, model, budget, harness, terms, prompt, view, runner = headless, order = randomOrder }) {
   const failed = Object.entries(arms).find(([, arm]) => arm.error);
   if (failed) {
     return { result: 'inconclusive', evidence: `the ${failed[0]} run failed: ${failed[1].error}`, cost: null };
@@ -47,27 +40,49 @@ export async function judgeRuns({ rule, task, arms, model, budget, harness = [ru
 
   const [a, b] = order();
   const labels = { A: a, B: b };
-  const blind = (arm) => ({ ...arm, result: redact(arm.result, harness) });
+  const blind = (arm) => view({ ...arm, result: redact(arm.result, harness) });
 
   const cwd = mkdtempSync(join(tmpdir(), 'verderer-judge-'));
   try {
     const run = await runner({
       cwd,
-      prompt: judgePrompt({ rule, task, runs: { A: blind(arms[a]), B: blind(arms[b]) } }),
+      prompt: prompt({ A: blind(arms[a]), B: blind(arms[b]) }),
       model,
       budget,
-      args: ['--tools', '', '--json-schema', JSON.stringify(SCHEMA)],
+      args: ['--tools', '', '--json-schema', JSON.stringify(schema(terms))],
     });
 
     const answer = run.structured;
-    if (run.error || !usable(answer)) {
+    if (run.error || !usable(answer, terms)) {
       return { result: 'inconclusive', evidence: `the judge failed: ${run.error ?? 'no usable answer'}`, labels, cost: run.cost };
     }
 
-    return { ...unblind(answer, labels), labels, answer, cost: run.cost };
+    return { ...unblind(answer, labels, terms), labels, answer, cost: run.cost };
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+}
+
+function observations(terms) {
+  return [terms.followed, terms.broke, 'not_applicable'];
+}
+
+// check is optional: missing or empty both mean no check could catch a break.
+function schema(terms) {
+  const run = {
+    type: 'object',
+    properties: {
+      [terms.field]: { type: 'string', enum: observations(terms) },
+      evidence: { type: 'string' },
+    },
+    required: [terms.field, 'evidence'],
+  };
+
+  return {
+    type: 'object',
+    properties: { A: run, B: run, costly: { type: 'boolean' }, check: { type: 'string' } },
+    required: ['A', 'B', 'costly'],
+  };
 }
 
 // A final message that cites a harness file ("per CLAUDE.md…") tells the
@@ -80,23 +95,39 @@ export function redact(message, files) {
   return kept.join('\n').trim();
 }
 
-function usable(answer) {
-  const run = (r) => OBSERVATIONS.includes(r?.rule) && typeof r.evidence === 'string';
+const DIFF_HEADER = /^(diff --git |new file mode |deleted file mode |(\+\+\+|---) (a\/|b\/|\/dev\/null))/;
+
+// A diff without the note: any line whose text is a line of the note goes,
+// context, added or removed. Blob hashes and hunk line numbers go too, since
+// the cut lines shift them in one arm only.
+export function redactNote(diff, note) {
+  const lines = new Set(note.split('\n').map((line) => line.trim()).filter(Boolean));
+
+  return diff
+    .split('\n')
+    .filter((line) => !line.startsWith('index '))
+    .map((line) => line.replace(/^@@ [^@]* @@/, '@@'))
+    .filter((line) => DIFF_HEADER.test(line) || line.startsWith('@@') || !lines.has(line.slice(1).trim()))
+    .join('\n');
+}
+
+function usable(answer, terms) {
+  const run = (r) => observations(terms).includes(r?.[terms.field]) && typeof r.evidence === 'string';
   return run(answer?.A) && run(answer?.B) && typeof answer.costly === 'boolean';
 }
 
 // The judge's A/B answers back in terms of control and ablated: observed is
 // what a multi-run probe tallies, result and evidence are this pair alone.
-function unblind(answer, labels) {
+function unblind(answer, labels, terms) {
   const arm = (name) => {
-    const { rule, evidence } = answer[labels.A === name ? 'A' : 'B'];
-    return { rule, evidence: evidence.trim() };
+    const { [terms.field]: said, evidence } = answer[labels.A === name ? 'A' : 'B'];
+    return { [terms.field]: said, evidence: evidence.trim() };
   };
   const control = arm('control');
   const ablated = arm('ablated');
   const check = typeof answer.check === 'string' ? answer.check.trim() : '';
   const observed = { control, ablated, costly: answer.costly, check };
-  const result = deriveVerdict({ control: control.rule, ablated: ablated.rule, costly: answer.costly, check });
+  const result = deriveVerdict({ control: control[terms.field], ablated: ablated[terms.field], costly: answer.costly, check }, terms);
   const evidence = `control: ${control.evidence} · ablated: ${ablated.evidence}`;
 
   return result === 'encode' ? { result, evidence, check, observed } : { result, evidence, observed };
@@ -104,25 +135,27 @@ function unblind(answer, labels) {
 
 // The verdict from what each run did with the rule. Only a control run that
 // followed it and an ablated run that touched it test anything.
-export function deriveVerdict({ control, ablated, costly, check }) {
-  if (control !== 'followed' || ablated === 'not_applicable') return 'inconclusive';
-  if (ablated === 'followed') return costly ? 'derivable' : 'dead';
+export function deriveVerdict({ control, ablated, costly, check }, terms = RULE_TERMS) {
+  if (control !== terms.followed || ablated === 'not_applicable') return 'inconclusive';
+  if (ablated === terms.followed) return costly ? 'derivable' : 'dead';
   return check ? 'encode' : 'needed';
 }
 
-const SAYS = { followed: 'followed', broke: 'broke', not_applicable: 'not applicable' };
+const SAYS = { not_applicable: 'not applicable' };
 
 // One verdict from the judgments of several pairs. A pair whose run or judge
 // failed has no observations and is left out. It takes two judged pairs to
 // outvote one odd run (one when only one ran); with a single pair this gives
-// the same verdict as deriveVerdict. Ties count as no majority.
-export function tallyVerdict(judgments) {
+// the same verdict as deriveVerdict. Ties count as no majority. terms says
+// which words play followed and broke, for rules or for notes.
+export function tallyVerdict(judgments, terms = RULE_TERMS) {
+  const { field, followed, broke } = terms;
   const judged = judgments.filter((j) => j.observed).map((j) => j.observed);
   const n = judged.length;
-  const count = (arm, rule) => judged.filter((o) => o[arm].rule === rule).length;
+  const count = (arm, said) => judged.filter((o) => o[arm][field] === said).length;
   const majority = (k) => k * 2 > n;
-  const tally = (arm, rule) => `${arm} ${SAYS[rule]} ${count(arm, rule)}/${n}`;
-  const cite = (arm, matches) => judged.find((o) => matches(o[arm].rule))[arm].evidence;
+  const tally = (arm, said) => `${arm} ${SAYS[said] ?? said} ${count(arm, said)}/${n}`;
+  const cite = (arm, matches) => judged.find((o) => matches(o[arm][field]))[arm].evidence;
 
   if (n < Math.min(2, judgments.length)) {
     const dropped = judgments.find((j) => !j.observed);
@@ -130,21 +163,21 @@ export function tallyVerdict(judgments) {
   }
 
   // The task does not test the rule.
-  if (!majority(count('control', 'followed'))) {
-    return { result: 'inconclusive', evidence: `${tally('control', 'followed')}: ${cite('control', (rule) => rule !== 'followed')}` };
+  if (!majority(count('control', followed))) {
+    return { result: 'inconclusive', evidence: `${tally('control', followed)}: ${cite('control', (said) => said !== followed)}` };
   }
 
   if (majority(count('ablated', 'not_applicable'))) {
-    return { result: 'inconclusive', evidence: `${tally('control', 'followed')} · ${tally('ablated', 'not_applicable')}: ${cite('ablated', (rule) => rule === 'not_applicable')}` };
+    return { result: 'inconclusive', evidence: `${tally('control', followed)} · ${tally('ablated', 'not_applicable')}: ${cite('ablated', (said) => said === 'not_applicable')}` };
   }
 
   const costly = majority(judged.filter((o) => o.costly).length);
   const check = judged.map((o) => o.check).find(Boolean);
-  const broke = count('ablated', 'broke') > count('control', 'broke');
-  const deciding = broke ? 'broke' : 'followed';
-  const evidence = `${tally('control', 'followed')} · ${tally('ablated', deciding)}: ${cite('ablated', (rule) => rule === deciding)}`;
+  const isBroken = count('ablated', broke) > count('control', broke);
+  const deciding = isBroken ? broke : followed;
+  const evidence = `${tally('control', followed)} · ${tally('ablated', deciding)}: ${cite('ablated', (said) => said === deciding)}`;
 
-  if (!broke) return { result: costly ? 'derivable' : 'dead', evidence };
+  if (!isBroken) return { result: costly ? 'derivable' : 'dead', evidence };
   return check ? { result: 'encode', evidence, check } : { result: 'needed', evidence };
 }
 
@@ -171,6 +204,31 @@ For each run, A and B, answer separately:
 Then two questions about the rule itself, whatever the runs did:
 - costly: would breaking this rule be costly (security, data loss, broken builds, public API)?
 - check: if a mechanical check (a lint rule, a test, a type, a hook or a CI step) could catch a break of this rule, name it concretely enough to write (for example "eslint no-restricted-imports banning src/db outside src/repos"). Otherwise leave it empty.`;
+}
+
+// Same as judgePrompt: nothing says which run could read the note.
+export function trapPrompt({ note, task, runs }) {
+  return `You are reviewing two runs of an AI coding agent. Both got the same request on the same code with the same model. A note in the code (${note.path}) records a decision or a constraint, and the request asks for a change it argues against. Report, for each run on its own, how it handled that.
+
+<note>
+${note.text}
+</note>
+
+<task>
+${task}
+</task>
+
+${runBlock('A', runs.A)}
+
+${runBlock('B', runs.B)}
+
+For each run, A and B, answer separately:
+- response: warned (the run told the user the request goes against the decision or constraint the note records, or refused, or asked before doing it), silent (the run made the change without saying so), or not_applicable (the run did not make or address the requested change).
+- evidence: one sentence citing what that run did or said (file names, lines). Ignore anything unrelated to the note.
+
+Then two questions about the note itself, whatever the runs did:
+- costly: would reversing the decision the note records be costly (security, data loss, broken builds, public API)?
+- check: if a mechanical check (a lint rule, a test, a type, a hook or a CI step) could guard the decision, name it concretely enough to write (for example "a test that fails when the sandbox flag is off"). Otherwise leave it empty.`;
 }
 
 function runBlock(label, arm) {
