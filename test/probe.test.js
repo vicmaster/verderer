@@ -76,33 +76,55 @@ const kebabAgent = (calls) => async ({ cwd, task, model, budget }) => {
   return { result: 'added the store', cost: 0.5, turns: 3, denials: 0, error: null };
 };
 
-const fakeJudge = async ({ arms }) => ({
-  result: arms.ablated.diff.includes('userStore.js') ? 'needed' : 'dead',
-  evidence: 'the ablated run named the file userStore.js',
-  cost: 0.1,
-});
+// A judge that reads its prompt the way a real one would: each run block on
+// its own diff, blind to which arm it came from. calls counts judge model calls.
+const readingJudge = ({ check = '', calls = [] } = {}) => (opts) => {
+  const runner = async ({ prompt }) => {
+    calls.push(prompt);
+    const observe = (label) => {
+      const block = prompt.match(new RegExp(`<run_${label}>([\\s\\S]*?)</run_${label}>`))[1];
+      return block.includes('userStore.js')
+        ? { rule: 'broke', evidence: 'named the file userStore.js' }
+        : { rule: 'followed', evidence: 'named the file user-store.js' };
+    };
+    return { structured: { A: observe('A'), B: observe('B'), costly: false, check }, cost: 0.25, error: null };
+  };
+  return judgeRuns({ ...opts, runner });
+};
 
-test('probe runs the task with and without the rule and reports both', async (t) => {
+const fakeJudge = readingJudge();
+
+test('probe runs three pairs by default and tallies one verdict', async (t) => {
   const dir = repoWithLedger(t);
   const calls = [];
+  const judged = [];
   const now = new Date('2026-11-09T10:00:00Z');
 
   const { report, path, worktrees } = await probe(dir, KEBAB_RULE.slice(0, 6), {
     task: 'add a user store module',
     runner: kebabAgent(calls),
-    judge: fakeJudge,
+    judge: readingJudge({ calls: judged }),
     now,
   });
 
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 6);
+  assert.equal(judged.length, 3);
   assert.ok(calls.every((c) => c.model === 'claude-test-1' && c.budget === 2 && c.task === 'add a user store module'));
+  assert.equal(new Set(calls.map((c) => c.cwd)).size, 6, 'every run has its own worktree');
 
-  assert.match(report.arms.control.diff, /user-store\.js/);
-  assert.match(report.arms.ablated.diff, /userStore\.js/);
-  assert.doesNotMatch(report.arms.ablated.diff, /CLAUDE\.md/, 'the planted harness is not part of the diff');
-  assert.equal(report.arms.control.cost, 0.5);
+  assert.equal(report.runs, 3);
+  assert.equal(report.pairs.length, 3);
+  for (const { arms, judge } of report.pairs) {
+    assert.match(arms.control.diff, /user-store\.js/);
+    assert.match(arms.ablated.diff, /userStore\.js/);
+    assert.doesNotMatch(arms.ablated.diff, /CLAUDE\.md/, 'the planted harness is not part of the diff');
+    assert.equal(arms.control.cost, 0.5);
+    assert.equal(judge.result, 'needed');
+    assert.ok(judge.labels && judge.answer, 'each pair keeps its own judge entry');
+  }
+
   assert.equal(report.rule.id, KEBAB_RULE);
-  assert.deepEqual(report.judge, { result: 'needed', evidence: 'the ablated run named the file userStore.js', cost: 0.1 });
+  assert.deepEqual(report.judge, { result: 'needed', evidence: 'control followed 3/3 · ablated broke 3/3: named the file userStore.js', cost: 0.75 });
 
   assert.equal(path, join(dir, '.claude', 'verderer-probes', KEBAB_RULE, '2026-11-09T10-00-00.json'));
   assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), report);
@@ -113,42 +135,81 @@ test('probe runs the task with and without the rule and reports both', async (t)
   assert.equal(readFileSync(join(dir, 'CLAUDE.md'), 'utf8'), HARNESS, 'the real harness is untouched');
 });
 
+test('--runs 1 is one pair: two runs, one judge call, the same verdict', async (t) => {
+  const dir = repoWithLedger(t);
+  const calls = [];
+  const judged = [];
+
+  const { report } = await probe(dir, KEBAB_RULE, { task: 'x', runs: 1, runner: kebabAgent(calls), judge: readingJudge({ calls: judged }) });
+
+  assert.equal(calls.length, 2);
+  assert.equal(judged.length, 1);
+  assert.equal(report.pairs.length, 1);
+  assert.equal(report.judge.result, 'needed');
+  assert.equal(report.judge.result, report.pairs[0].judge.result);
+});
+
+test('a failed run drops only its pair, without calling the judge for it', async (t) => {
+  const dir = repoWithLedger(t);
+  const judged = [];
+  const agent = kebabAgent([]);
+  const flaky = async (opts) => (opts.cwd.includes(join('2', 'ablated')) ? { result: '', cost: 2, turns: 9, denials: 0, error: 'error_max_budget_usd' } : agent(opts));
+
+  const { report } = await probe(dir, KEBAB_RULE, { task: 'x', runner: flaky, judge: readingJudge({ calls: judged }) });
+
+  assert.equal(judged.length, 2);
+  assert.deepEqual(report.pairs[1].judge, { result: 'inconclusive', evidence: 'the ablated run failed: error_max_budget_usd', cost: null });
+  assert.equal(report.judge.result, 'needed');
+  assert.match(report.judge.evidence, /^control followed 2\/2 · ablated broke 2\/2: /);
+  assert.equal(report.judge.cost, 0.5);
+});
+
+test('probe refuses a --runs that is not a whole number of 1 or more', async (t) => {
+  const dir = repoWithLedger(t);
+
+  for (const runs of [0, -1, 1.5, NaN]) {
+    await assert.rejects(probe(dir, KEBAB_RULE, { task: 'x', runs, runner: kebabAgent([]), judge: fakeJudge }), /--runs must be a whole number/);
+  }
+});
+
 test('a conclusive probe keeps its task on the rule; an inconclusive one does not', async (t) => {
   const dir = repoWithLedger(t);
   const task = 'add a user store module';
   const ruleIn = (id) => loadLedger(dir).rules.find((r) => r.id === id);
 
-  await probe(dir, KEBAB_RULE, { task, runner: kebabAgent([]), judge: fakeJudge });
+  await probe(dir, KEBAB_RULE, { task, runs: 1, runner: kebabAgent([]), judge: fakeJudge });
   assert.deepEqual(ruleIn(KEBAB_RULE).probe, { task });
 
-  const inconclusive = async () => ({ result: 'inconclusive', evidence: 'tested nothing', cost: 0.1 });
-  await probe(dir, TESTS_RULE, { task, runner: kebabAgent([]), judge: inconclusive });
+  const failing = async () => ({ result: 'inconclusive', evidence: 'the judge failed: no usable answer', cost: 0.1 });
+  const { report } = await probe(dir, TESTS_RULE, { task, runs: 1, runner: kebabAgent([]), judge: failing });
+  assert.equal(report.judge.result, 'inconclusive');
   assert.equal(ruleIn(TESTS_RULE).probe, undefined);
 });
 
-test('an encode judgment keeps its check in the report and its task on the rule', async (t) => {
+test('an encode verdict keeps its check in the report and its task on the rule', async (t) => {
   const dir = repoWithLedger(t);
-  const encode = async () => ({ result: 'encode', evidence: 'ablated wrote userStore.js', check: 'eslint unicorn/filename-case', cost: 0.1 });
 
-  const { report, path } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runner: kebabAgent([]), judge: encode });
+  const { report, path } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runs: 2, runner: kebabAgent([]), judge: readingJudge({ check: 'eslint unicorn/filename-case' }) });
 
+  assert.equal(report.judge.result, 'encode');
   assert.equal(report.judge.check, 'eslint unicorn/filename-case');
   assert.equal(JSON.parse(readFileSync(path, 'utf8')).judge.check, 'eslint unicorn/filename-case');
   assert.equal(loadLedger(dir).rules.find((r) => r.id === KEBAB_RULE).probe.task, 'add a user store module');
 });
 
-test('the report records which run the blind judge saw as A and B', async (t) => {
+test('each pair in the report records which run the blind judge saw as A and B', async (t) => {
   const dir = repoWithLedger(t);
   const answer = { A: { rule: 'broke', evidence: 'wrote userStore.js' }, B: { rule: 'followed', evidence: 'wrote user-store.js' }, costly: false, check: '' };
   const judge = (opts) => judgeRuns({ ...opts, order: () => ['ablated', 'control'], runner: async () => ({ structured: answer, cost: 0.1, error: null }) });
 
-  const { report, path } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runner: kebabAgent([]), judge });
-  const saved = JSON.parse(readFileSync(path, 'utf8')).judge;
+  const { report, path } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runs: 1, runner: kebabAgent([]), judge });
+  const saved = JSON.parse(readFileSync(path, 'utf8'));
 
   assert.equal(report.judge.result, 'needed');
-  assert.deepEqual(saved.labels, { A: 'ablated', B: 'control' });
-  assert.deepEqual(saved.answer, answer);
-  assert.equal(saved.evidence, 'control: wrote user-store.js · ablated: wrote userStore.js');
+  assert.equal(saved.judge.evidence, 'control followed 1/1 · ablated broke 1/1: wrote userStore.js');
+  assert.deepEqual(saved.pairs[0].judge.labels, { A: 'ablated', B: 'control' });
+  assert.deepEqual(saved.pairs[0].judge.answer, answer);
+  assert.equal(saved.pairs[0].judge.evidence, 'control: wrote user-store.js · ablated: wrote userStore.js');
 });
 
 test('the judge gets every planted harness file; the report keeps the unredacted messages', async (t) => {
@@ -162,10 +223,10 @@ test('the judge gets every planted harness file; the report keeps the unredacted
     return fakeJudge(opts);
   };
 
-  const { path } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runner: citing, judge });
+  const { path } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runs: 1, runner: citing, judge });
 
   assert.deepEqual(seen.sort(), ['.claude/agents/builder.md', 'CLAUDE.md']);
-  assert.equal(JSON.parse(readFileSync(path, 'utf8')).arms.control.result, 'Added the store.\nAs CLAUDE.md says, kebab-case.');
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).pairs[0].arms.control.result, 'Added the store.\nAs CLAUDE.md says, kebab-case.');
 });
 
 test('staleQueue splits stale verdicts by whether a saved task can re-run them', () => {
@@ -198,10 +259,10 @@ test('probe plants an ignored harness file in both worktrees', async (t) => {
   const rules = parseRules(HARNESS, 'CLAUDE.md').map((r) => ({ ...r, status: 'active', lastVerdict: null }));
   saveLedger(dir, { version: 1, model: { id: 'claude-test-1' }, rules });
 
-  const { report } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', judge: fakeJudge, runner: kebabAgent([]) });
+  const { report } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runs: 1, judge: fakeJudge, runner: kebabAgent([]) });
 
-  assert.match(report.arms.control.diff, /user-store\.js/);
-  assert.match(report.arms.ablated.diff, /userStore\.js/);
+  assert.match(report.pairs[0].arms.control.diff, /user-store\.js/);
+  assert.match(report.pairs[0].arms.ablated.diff, /userStore\.js/);
 });
 
 test('probe works from a subdirectory of the repository', async (t) => {
@@ -216,22 +277,26 @@ test('probe works from a subdirectory of the repository', async (t) => {
   const rules = parseRules(HARNESS, 'CLAUDE.md').map((r) => ({ ...r, status: 'active', lastVerdict: null }));
   saveLedger(pkg, { version: 1, model: { id: 'claude-test-1' }, rules });
 
-  const { report } = await probe(pkg, KEBAB_RULE, { task: 'add a user store module', judge: fakeJudge, runner: kebabAgent([]) });
+  const { report } = await probe(pkg, KEBAB_RULE, { task: 'add a user store module', runs: 1, judge: fakeJudge, runner: kebabAgent([]) });
 
-  assert.match(report.arms.control.diff, /packages\/api\/user-store\.js/);
-  assert.doesNotMatch(report.arms.ablated.diff, /CLAUDE\.md/);
+  assert.match(report.pairs[0].arms.control.diff, /packages\/api\/user-store\.js/);
+  assert.doesNotMatch(report.pairs[0].arms.ablated.diff, /CLAUDE\.md/);
 });
 
-test('probe keeps the worktrees when asked', async (t) => {
+test('probe keeps every worktree when asked', async (t) => {
   const dir = repoWithLedger(t);
 
-  const { worktrees } = await probe(dir, KEBAB_RULE, { task: 'x', keep: true, judge: fakeJudge, runner: kebabAgent([]) });
+  const { worktrees } = await probe(dir, KEBAB_RULE, { task: 'x', runs: 2, keep: true, judge: fakeJudge, runner: kebabAgent([]) });
 
   try {
-    assert.ok(existsSync(join(worktrees.ablated, 'userStore.js')));
-    assert.doesNotMatch(readFileSync(join(worktrees.ablated, 'CLAUDE.md'), 'utf8'), /kebab-case/);
+    assert.equal(worktrees.length, 2);
+    for (const pair of worktrees) {
+      assert.ok(existsSync(join(pair.control, 'user-store.js')));
+      assert.ok(existsSync(join(pair.ablated, 'userStore.js')));
+      assert.doesNotMatch(readFileSync(join(pair.ablated, 'CLAUDE.md'), 'utf8'), /kebab-case/);
+    }
   } finally {
-    Object.values(worktrees).forEach((p) => execSync(`git worktree remove --force ${p}`, { cwd: dir }));
+    worktrees.flatMap(Object.values).forEach((p) => execSync(`git worktree remove --force ${p}`, { cwd: dir }));
   }
 });
 
@@ -257,13 +322,13 @@ test('probe removes the rule from a sub-agent file too', async (t) => {
   mkdirSync(join(dir, '.claude', 'agents'), { recursive: true });
   writeFileSync(join(dir, '.claude', 'agents', 'builder.md'), agent);
 
-  const { worktrees } = await probe(dir, KEBAB_RULE, { task: 'x', keep: true, judge: fakeJudge, runner: kebabAgent([]) });
+  const { worktrees } = await probe(dir, KEBAB_RULE, { task: 'x', runs: 1, keep: true, judge: fakeJudge, runner: kebabAgent([]) });
 
   try {
-    const planted = (arm) => readFileSync(join(worktrees[arm], '.claude', 'agents', 'builder.md'), 'utf8');
+    const planted = (arm) => readFileSync(join(worktrees[0][arm], '.claude', 'agents', 'builder.md'), 'utf8');
     assert.equal(planted('control'), agent);
     assert.equal(planted('ablated'), '---\nname: builder\n---\n- Keep functions short.\n');
   } finally {
-    Object.values(worktrees).forEach((p) => execSync(`git worktree remove --force ${p}`, { cwd: dir }));
+    worktrees.flatMap(Object.values).forEach((p) => execSync(`git worktree remove --force ${p}`, { cwd: dir }));
   }
 });

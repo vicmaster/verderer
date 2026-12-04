@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync } from 'nod
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { headless } from './claude.js';
-import { judgeRuns } from './judge.js';
+import { judgeRuns, tallyVerdict } from './judge.js';
 import { parseRules } from './parse.js';
 import { harnessFiles } from './scan.js';
 import { repoPrefix, addWorktree, removeWorktree, worktreeChanges } from './git.js';
@@ -19,12 +19,13 @@ export function ablate(markdown, source, id) {
   return lines.join('\n');
 }
 
-// An inquest by experiment: the same task in two checkouts of HEAD, one with
-// the full harness (control) and one without the rule (ablated), on the
-// model the ledger records. A judge reads both diffs and proposes a verdict;
-// recording it is yours.
-export async function probe(dir, prefix, { task, budget = 2, keep = false, runner = runAgent, judge = judgeRuns, now = new Date() } = {}) {
+// An inquest by experiment: the same task in checkouts of HEAD, with the full
+// harness (control) and without the rule (ablated), on the model the ledger
+// records. Agent runs vary, so it runs several such pairs; a blind judge reads
+// each pair and the verdict is tallied across them. Recording it is yours.
+export async function probe(dir, prefix, { task, budget = 2, runs = 3, keep = false, runner = runAgent, judge = judgeRuns, now = new Date() } = {}) {
   if (!task) throw new Error('a probe needs --task: work that forces the decision the rule is about');
+  if (!Number.isInteger(runs) || runs < 1) throw new Error('--runs must be a whole number, 1 or more');
 
   const ledger = loadLedger(dir);
   if (ledger.rules.length === 0) throw new Error('no ledger — run `verderer scan` first');
@@ -44,34 +45,45 @@ export async function probe(dir, prefix, { task, budget = 2, keep = false, runne
   const harness = harnessVersions(dir, rule.id);
   const planted = Object.keys(harness.control).map((source) => join(sub, source));
   const root = mkdtempSync(join(tmpdir(), `verderer-probe-${rule.id}-`));
-  const arms = { control: join(root, 'control'), ablated: join(root, 'ablated') };
+  const worktrees = Array.from({ length: runs }, (_, i) => ({
+    control: join(root, String(i + 1), 'control'),
+    ablated: join(root, String(i + 1), 'ablated'),
+  }));
+  const subject = { id: rule.id, text: rule.text, source: rule.source };
+
+  // One control and one ablated run, then the judge on just those two.
+  const runPair = async (paths) => {
+    const results = await Promise.all(
+      Object.values(paths).map((path) => runner({ cwd: join(path, sub), task, model, budget })),
+    );
+    const arms = Object.fromEntries(
+      Object.entries(paths).map(([arm, path], i) => [arm, { ...results[i], ...worktreeChanges(path, planted) }]),
+    );
+    return { arms, judge: await judge({ rule: subject, task, arms, model, budget, harness: Object.keys(harness.control) }) };
+  };
 
   try {
-    for (const [arm, path] of Object.entries(arms)) {
-      addWorktree(dir, path);
-      for (const [source, text] of Object.entries(harness[arm])) {
-        const file = join(path, sub, source);
-        mkdirSync(dirname(file), { recursive: true });
-        writeFileSync(file, text);
+    for (const pair of worktrees) {
+      for (const [arm, path] of Object.entries(pair)) {
+        addWorktree(dir, path);
+        for (const [source, text] of Object.entries(harness[arm])) {
+          const file = join(path, sub, source);
+          mkdirSync(dirname(file), { recursive: true });
+          writeFileSync(file, text);
+        }
       }
     }
 
-    const runs = await Promise.all(
-      Object.values(arms).map((path) => runner({ cwd: join(path, sub), task, model, budget })),
-    );
-
-    const results = Object.fromEntries(
-      Object.entries(arms).map(([arm, path], i) => [arm, { ...runs[i], ...worktreeChanges(path, planted) }]),
-    );
-    const subject = { id: rule.id, text: rule.text, source: rule.source };
+    const pairs = await Promise.all(worktrees.map(runPair));
 
     const report = {
       rule: subject,
       task,
       model,
       date: now.toISOString(),
-      arms: results,
-      judge: await judge({ rule: subject, task, arms: results, model, budget, harness: Object.keys(harness.control) }),
+      runs,
+      judge: { ...tallyVerdict(pairs.map((p) => p.judge)), cost: sumCosts(pairs.map((p) => p.judge.cost)) },
+      pairs,
     };
 
     const path = saveReport(dir, report, now);
@@ -81,13 +93,21 @@ export async function probe(dir, prefix, { task, budget = 2, keep = false, runne
       saveLedger(dir, setProbeTask(loadLedger(dir), rule.id, task));
     }
 
-    return { report, path, worktrees: keep ? arms : null };
+    return { report, path, worktrees: keep ? worktrees : null };
   } finally {
     if (!keep) {
-      for (const path of Object.values(arms)) removeWorktree(dir, path);
+      for (const pair of worktrees) {
+        for (const path of Object.values(pair)) removeWorktree(dir, path);
+      }
       rmSync(root, { recursive: true, force: true });
     }
   }
+}
+
+// null when nothing was paid for (no judge was called), so it reads as unknown, not free.
+function sumCosts(costs) {
+  const known = costs.filter((cost) => cost !== null && cost !== undefined);
+  return known.length === 0 ? null : known.reduce((sum, cost) => sum + cost, 0);
 }
 
 // Stale verdicts split by whether a saved task can re-run their inquest.

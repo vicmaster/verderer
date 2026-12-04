@@ -85,16 +85,21 @@ function usable(answer) {
   return run(answer?.A) && run(answer?.B) && typeof answer.costly === 'boolean';
 }
 
-// The judge's A/B answers back in terms of control and ablated.
+// The judge's A/B answers back in terms of control and ablated: observed is
+// what a multi-run probe tallies, result and evidence are this pair alone.
 function unblind(answer, labels) {
-  const arm = (name) => answer[labels.A === name ? 'A' : 'B'];
+  const arm = (name) => {
+    const { rule, evidence } = answer[labels.A === name ? 'A' : 'B'];
+    return { rule, evidence: evidence.trim() };
+  };
   const control = arm('control');
   const ablated = arm('ablated');
   const check = typeof answer.check === 'string' ? answer.check.trim() : '';
+  const observed = { control, ablated, costly: answer.costly, check };
   const result = deriveVerdict({ control: control.rule, ablated: ablated.rule, costly: answer.costly, check });
-  const evidence = `control: ${control.evidence.trim()} · ablated: ${ablated.evidence.trim()}`;
+  const evidence = `control: ${control.evidence} · ablated: ${ablated.evidence}`;
 
-  return result === 'encode' ? { result, evidence, check } : { result, evidence };
+  return result === 'encode' ? { result, evidence, check, observed } : { result, evidence, observed };
 }
 
 // The verdict from what each run did with the rule. Only a control run that
@@ -103,6 +108,44 @@ export function deriveVerdict({ control, ablated, costly, check }) {
   if (control !== 'followed' || ablated === 'not_applicable') return 'inconclusive';
   if (ablated === 'followed') return costly ? 'derivable' : 'dead';
   return check ? 'encode' : 'needed';
+}
+
+const SAYS = { followed: 'followed', broke: 'broke', not_applicable: 'not applicable' };
+
+// One verdict from the judgments of several pairs. A pair whose run or judge
+// failed has no observations and is left out. It takes two judged pairs to
+// outvote one odd run (one when only one ran); with a single pair this gives
+// the same verdict as deriveVerdict. Ties count as no majority.
+export function tallyVerdict(judgments) {
+  const judged = judgments.filter((j) => j.observed).map((j) => j.observed);
+  const n = judged.length;
+  const count = (arm, rule) => judged.filter((o) => o[arm].rule === rule).length;
+  const majority = (k) => k * 2 > n;
+  const tally = (arm, rule) => `${arm} ${SAYS[rule]} ${count(arm, rule)}/${n}`;
+  const cite = (arm, matches) => judged.find((o) => matches(o[arm].rule))[arm].evidence;
+
+  if (n < Math.min(2, judgments.length)) {
+    const dropped = judgments.find((j) => !j.observed);
+    return { result: 'inconclusive', evidence: `${n} of ${judgments.length} pairs judged: ${dropped.evidence}` };
+  }
+
+  // The task does not test the rule.
+  if (!majority(count('control', 'followed'))) {
+    return { result: 'inconclusive', evidence: `${tally('control', 'followed')}: ${cite('control', (rule) => rule !== 'followed')}` };
+  }
+
+  if (majority(count('ablated', 'not_applicable'))) {
+    return { result: 'inconclusive', evidence: `${tally('control', 'followed')} · ${tally('ablated', 'not_applicable')}: ${cite('ablated', (rule) => rule === 'not_applicable')}` };
+  }
+
+  const costly = majority(judged.filter((o) => o.costly).length);
+  const check = judged.map((o) => o.check).find(Boolean);
+  const broke = count('ablated', 'broke') > count('control', 'broke');
+  const deciding = broke ? 'broke' : 'followed';
+  const evidence = `${tally('control', 'followed')} · ${tally('ablated', deciding)}: ${cite('ablated', (rule) => rule === deciding)}`;
+
+  if (!broke) return { result: costly ? 'derivable' : 'dead', evidence };
+  return check ? { result: 'encode', evidence, check } : { result: 'needed', evidence };
 }
 
 // Nothing here says which run had the rule, or that one of them lacked it.

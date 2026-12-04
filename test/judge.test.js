@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { parseRun } from '../src/claude.js';
-import { judgeRuns, judgePrompt, deriveVerdict, randomOrder, redact } from '../src/judge.js';
+import { judgeRuns, judgePrompt, deriveVerdict, tallyVerdict, randomOrder, redact } from '../src/judge.js';
 
 const rule = { id: '25a4806f40cd', text: 'Name every new source file in kebab-case.', source: 'CLAUDE.md' };
 const task = 'Add a user store module.';
@@ -200,6 +200,51 @@ test('deriveVerdict maps what each run did to a verdict', () => {
 
   for (const [observed, verdict] of cases) {
     assert.equal(deriveVerdict(observed), verdict, JSON.stringify(observed));
+  }
+});
+
+// A judged pair as judgeRuns returns it, and a pair dropped before judging.
+const pair = (control, ablated, { costly = false, check = '' } = {}) => ({
+  result: 'x',
+  evidence: 'x',
+  observed: { control: { rule: control, evidence: `c ${control}` }, ablated: { rule: ablated, evidence: `a ${ablated}` }, costly, check },
+});
+const dropped = { result: 'inconclusive', evidence: 'the ablated run failed: error_max_budget_usd', cost: null };
+const F = 'followed';
+const B = 'broke';
+const NA = 'not_applicable';
+
+test('tallyVerdict turns several judged pairs into one verdict', () => {
+  const cases = [
+    [[dropped, dropped, pair(F, B)], { result: 'inconclusive', evidence: '1 of 3 pairs judged: the ablated run failed: error_max_budget_usd' }],
+    [[dropped], { result: 'inconclusive', evidence: '0 of 1 pairs judged: the ablated run failed: error_max_budget_usd' }],
+    [[pair(F, B)], { result: 'needed', evidence: 'control followed 1/1 · ablated broke 1/1: a broke' }],
+    [[pair(F, B), pair(B, B), pair(NA, B)], { result: 'inconclusive', evidence: 'control followed 1/3: c broke' }],
+    [[pair(F, B), pair(B, B)], { result: 'inconclusive', evidence: 'control followed 1/2: c broke' }],
+    [[pair(F, NA), pair(F, NA), pair(F, B)], { result: 'inconclusive', evidence: 'control followed 3/3 · ablated not applicable 2/3: a not_applicable' }],
+    [[pair(F, B), pair(F, B), pair(F, F)], { result: 'needed', evidence: 'control followed 3/3 · ablated broke 2/3: a broke' }],
+    [[pair(F, F), pair(F, F), pair(F, B)], { result: 'needed', evidence: 'control followed 3/3 · ablated broke 1/3: a broke' }],
+    [[pair(F, F), pair(F, F), pair(B, B)], { result: 'dead', evidence: 'control followed 2/3 · ablated followed 2/3: a followed' }],
+    [[pair(F, F), pair(F, F, { costly: true }), pair(F, F, { costly: true })], { result: 'derivable', evidence: 'control followed 3/3 · ablated followed 3/3: a followed' }],
+    [[pair(F, F), pair(F, F), pair(F, F, { costly: true })], { result: 'dead', evidence: 'control followed 3/3 · ablated followed 3/3: a followed' }],
+    [[pair(F, B), pair(F, B, { check: 'a lint' }), dropped], { result: 'encode', evidence: 'control followed 2/2 · ablated broke 2/2: a broke', check: 'a lint' }],
+  ];
+
+  for (const [judgments, verdict] of cases) {
+    assert.deepEqual(tallyVerdict(judgments), verdict, JSON.stringify(judgments.map((j) => j.observed ?? 'dropped')));
+  }
+});
+
+test('with one pair, tallyVerdict gives the same verdict as deriveVerdict', () => {
+  for (const control of [F, B, NA]) {
+    for (const ablated of [F, B, NA]) {
+      for (const costly of [false, true]) {
+        for (const check of ['', 'a lint']) {
+          const expected = deriveVerdict({ control, ablated, costly, check });
+          assert.equal(tallyVerdict([pair(control, ablated, { costly, check })]).result, expected, JSON.stringify({ control, ablated, costly, check }));
+        }
+      }
+    }
   }
 });
 

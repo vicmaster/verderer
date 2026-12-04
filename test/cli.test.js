@@ -98,3 +98,14 @@ test('conclude --record saves the check on the verdict', (t) => {
   assert.equal(lastVerdict.result, 'encode');
   assert.equal(lastVerdict.check, "eslint import/no-commonjs ('src/')");
 });
+
+test('probe refuses a --runs that is not a whole number of 1 or more, before running anything', async (t) => {
+  const dir = ledgerDir(t);
+  const printed = output(t);
+
+  for (const runs of ['0', '1.5', 'three']) {
+    assert.equal(await run(['probe', '9f2c', dir, '--task', 'x', '--runs', runs]), 1);
+    assert.equal(await run(['probe', '--stale', dir, '--runs', runs]), 1);
+  }
+  assert.match(printed(), /--runs must be a whole number, 1 or more/);
+});

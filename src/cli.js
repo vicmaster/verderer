@@ -13,11 +13,12 @@ Usage:
                                          record an inquest: dead | derivable | needed | encode
                                          (id prefix is enough; encode needs --check, the lint,
                                          test, type or hook that would enforce the rule)
-  verderer probe <id> [dir] --task <text> [--budget <usd>] [--keep] [--record]
+  verderer probe <id> [dir] --task <text> [--runs <n>] [--budget <usd>] [--keep] [--record]
                                          run the task with and without the rule, on the
-                                         ledger's model, in two throwaway worktrees; a judge
-                                         proposes the verdict, --record saves it
-  verderer probe --stale [dir] [--budget <usd>] [--record]
+                                         ledger's model, in throwaway worktrees, --runs pairs
+                                         (default 3); a blind judge reads each pair, the
+                                         verdict is tallied, --record saves it
+  verderer probe --stale [dir] [--runs <n>] [--budget <usd>] [--record]
                                          re-run every stale verdict with its rule's saved task
 
 Scan reads CLAUDE.md, AGENTS.md, GEMINI.md, .claude/agents/*.md,
@@ -39,6 +40,7 @@ export async function run(argv) {
     else if (argv[i] === '--check') flags.check = argv[++i];
     else if (argv[i] === '--task') flags.task = argv[++i];
     else if (argv[i] === '--budget') flags.budget = Number(argv[++i]);
+    else if (argv[i] === '--runs') flags.runs = Number(argv[++i]);
     else if (argv[i] === '--keep') flags.keep = true;
     else if (argv[i] === '--record') flags.record = true;
     else if (argv[i] === '--stale') flags.stale = true;
@@ -185,43 +187,42 @@ function cmdVerdict(dir, id, result, { evidence, check }) {
   }
 }
 
-async function cmdProbe(dir, id, { task, budget, keep, record }) {
+async function cmdProbe(dir, id, { task, budget, runs, keep, record }) {
   if (!id || !task) {
-    console.error('usage: verderer probe <id> [dir] --task <text> [--budget <usd>] [--keep] [--record]');
-    console.error('       verderer probe --stale [dir] [--budget <usd>] [--record]');
+    console.error('usage: verderer probe <id> [dir] --task <text> [--runs <n>] [--budget <usd>] [--keep] [--record]');
+    console.error('       verderer probe --stale [dir] [--runs <n>] [--budget <usd>] [--record]');
     console.error('  the task should force the decision the rule is about,');
     console.error('  e.g. "add a user store module" for a file-naming rule');
     return 1;
   }
 
-  if (!validBudget(budget)) return 1;
+  if (!validBudget(budget) || !validRuns(runs)) return 1;
 
   let outcome;
   try {
-    outcome = await probe(dir, id, { task, budget, keep });
+    outcome = await probe(dir, id, { task, budget, runs, keep });
   } catch (err) {
     console.error(err.message);
     return 1;
   }
 
   const { report, path, worktrees } = outcome;
-  const { control, ablated } = report.arms;
 
   console.log(`probe ${report.rule.id} on ${report.model}`);
   console.log(`  ${truncate(report.rule.text, 100)}\n`);
-  printArm('control (full harness)', control);
-  printArm('ablated (rule removed)', ablated);
-
-  if (control.diff === ablated.diff) console.log('both runs made the same changes');
+  report.pairs.forEach((pair, i) => printPair(pair, i + 1));
 
   const { judge } = report;
-  const judgeCost = judge.cost === null ? '' : ` · $${judge.cost.toFixed(2)}`;
-  console.log(`judge${judgeCost}: ${judge.result}`);
+  console.log(`${pairTally(report)} · $${probeCost(report).toFixed(2)} in all`);
+  console.log(`judge: ${judge.result}`);
   console.log(indent(judge.evidence));
   if (judge.check) console.log(`  check: ${judge.check}`);
   console.log('');
 
-  if (worktrees) console.log(`worktrees kept: ${worktrees.control}  ${worktrees.ablated}`);
+  if (worktrees) {
+    console.log('worktrees kept:');
+    for (const pair of worktrees) console.log(`  ${pair.control}  ${pair.ablated}`);
+  }
   console.log(`report: ${path}\n`);
   conclude(dir, report, path, record);
 
@@ -230,13 +231,13 @@ async function cmdProbe(dir, id, { task, budget, keep, record }) {
 
 // Re-run every stale inquest with the task its rule was last probed with,
 // on the model the repo runs on now.
-async function cmdProbeStale(dir, { task, budget, record }) {
+async function cmdProbeStale(dir, { task, budget, runs, record }) {
   if (task) {
     console.error('--stale re-runs each rule with its saved task: drop --task');
     return 1;
   }
 
-  if (!validBudget(budget)) return 1;
+  if (!validBudget(budget) || !validRuns(runs)) return 1;
 
   const ledger = loadLedger(dir);
   if (ledger.rules.length === 0) {
@@ -258,8 +259,8 @@ async function cmdProbeStale(dir, { task, budget, record }) {
     console.log(`${rule.id}  ${truncate(rule.text, 80)}`);
 
     try {
-      const { report, path } = await probe(dir, rule.id, { task: rule.probe.task, budget });
-      console.log(`  was ${rule.lastVerdict.result} (${reason}) · now ${report.judge.result} · $${probeCost(report).toFixed(2)}`);
+      const { report, path } = await probe(dir, rule.id, { task: rule.probe.task, budget, runs });
+      console.log(`  was ${rule.lastVerdict.result} (${reason}) · now ${report.judge.result} · ${pairTally(report)} · $${probeCost(report).toFixed(2)}`);
       console.log(indent(report.judge.evidence));
       if (report.judge.check) console.log(`  check: ${report.judge.check}`);
       conclude(dir, report, path, record);
@@ -304,9 +305,16 @@ export function conclude(dir, report, path, record) {
   console.log(`  recorded: ${rule.id} ${judge.result} on ${rule.lastVerdict.model}`);
 }
 
+// Every run and every judge call of the probe.
 function probeCost(report) {
-  const costs = [report.arms.control.cost, report.arms.ablated.cost, report.judge.cost];
+  const costs = report.pairs.flatMap(({ arms, judge }) => [arms.control.cost, arms.ablated.cost, judge.cost]);
   return costs.reduce((sum, cost) => sum + (cost ?? 0), 0);
+}
+
+// A pair is judged when the judge returned observations; the rest were dropped.
+function pairTally(report) {
+  const judged = report.pairs.filter((pair) => pair.judge.observed).length;
+  return `${judged} of ${report.pairs.length} pair(s) judged`;
 }
 
 function validBudget(budget) {
@@ -316,8 +324,29 @@ function validBudget(budget) {
   return false;
 }
 
+function validRuns(runs) {
+  if (runs === undefined || (Number.isInteger(runs) && runs >= 1)) return true;
+
+  console.error('--runs must be a whole number, 1 or more');
+  return false;
+}
+
 function shellQuote(text) {
   return `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
+function printPair(pair, n) {
+  const { arms, judge } = pair;
+  console.log(`pair ${n}`);
+  printArm('control (full harness)', arms.control);
+  printArm('ablated (rule removed)', arms.ablated);
+
+  if (arms.control.diff === arms.ablated.diff) console.log('both runs made the same changes');
+
+  const cost = judge.cost === null ? '' : ` · $${judge.cost.toFixed(2)}`;
+  const { observed } = judge;
+  console.log(observed ? `judge${cost}: control ${observed.control.rule} · ablated ${observed.ablated.rule}` : `dropped: ${judge.evidence}`);
+  console.log('');
 }
 
 function printArm(label, arm) {
