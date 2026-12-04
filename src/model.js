@@ -18,9 +18,13 @@ export function detectModel(dir, { home = homedir(), codexHome = process.env.COD
 const RECENT_TRANSCRIPTS = 5;
 const RECENT_ROLLOUTS = 200;
 
+// Where Claude Code keeps the session logs of sessions started in dir.
+export function claudeProjectDir(dir, home = homedir()) {
+  return join(home, '.claude', 'projects', dir.replace(/[^a-zA-Z0-9]/g, '-'));
+}
+
 function fromClaudeTranscripts(dir, home) {
-  const slug = dir.replace(/[^a-zA-Z0-9]/g, '-');
-  const projectDir = join(home, '.claude', 'projects', slug);
+  const projectDir = claudeProjectDir(dir, home);
   if (!existsSync(projectDir)) return null;
 
   const transcripts = newestFirst(

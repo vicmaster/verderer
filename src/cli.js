@@ -1,6 +1,8 @@
+import { existsSync } from 'node:fs';
 import { resolve, relative } from 'node:path';
 import { scan } from './scan.js';
 import { probe, staleQueue } from './probe.js';
+import { usage } from './usage.js';
 import { loadLedger, saveLedger, ledgerPath, staleVerdicts, staleReason, recordVerdict, encodeQueue, isoToday } from './ledger.js';
 
 const HELP = `verderer — a rule ledger for AI agent harnesses
@@ -20,6 +22,10 @@ Usage:
                                          verdict is tallied, --record saves it
   verderer probe --stale [dir] [--runs <n>] [--budget <usd>] [--record]
                                          re-run every stale verdict with its rule's saved task
+  verderer usage [dir] [--also <path>]...
+                                         which skills and sub-agents Claude Code sessions ever
+                                         opened, from the session logs; --also adds docs (a file
+                                         or a folder of markdown) that count only when read
 
 Scan reads CLAUDE.md, AGENTS.md, GEMINI.md, .claude/agents/*.md,
 .claude/skills/*/SKILL.md and .cursor/rules/. It also records which model the
@@ -44,6 +50,7 @@ export async function run(argv) {
     else if (argv[i] === '--keep') flags.keep = true;
     else if (argv[i] === '--record') flags.record = true;
     else if (argv[i] === '--stale') flags.stale = true;
+    else if (argv[i] === '--also') flags.also = [...(flags.also ?? []), argv[++i]];
     else positional.push(argv[i]);
   }
 
@@ -61,6 +68,8 @@ export async function run(argv) {
       const [id, result, dirArg] = args;
       return cmdVerdict(resolve(dirArg ?? '.'), id, result, flags);
     }
+    case 'usage':
+      return cmdUsage(dir, flags.also ?? []);
     case 'probe': {
       if (flags.stale) return cmdProbeStale(dir, flags);
       const [id, dirArg] = args;
@@ -143,6 +152,68 @@ function printEncodeQueue(ledger) {
     console.log(`${rule.id}  ${truncate(rule.text, 80)}`);
     console.log(`  check: ${rule.lastVerdict.check}`);
   }
+}
+
+async function cmdUsage(dir, also) {
+  let found;
+  try {
+    found = await usage(dir, { also });
+  } catch (err) {
+    console.error(err.message);
+    return 1;
+  }
+
+  const { logs, always, untracked, report } = found;
+  const ledger = existsSync(ledgerPath(dir)) ? loadLedger(dir) : null;
+
+  if (ledger?.model?.source === 'codex-sessions') {
+    console.log(`the ledger's model (${ledger.model.id}) comes from Codex sessions; usage reads Claude Code logs only`);
+  }
+
+  if (report.sessions === 0) {
+    console.log(`no Claude Code session logs for this repo (looked in ${logs})`);
+    return 0;
+  }
+
+  const window = report.first ? `, ${report.first} to ${report.last}` : '';
+  console.log(`${report.sessions} session(s) read${window}\n`);
+
+  if (always.length > 0) console.log(`always loaded, so not counted: ${always.join(', ')}`);
+  if (untracked.length > 0) console.log(`not tracked, no Claude Code logs for Cursor: ${untracked.join(', ')}`);
+  if (always.length + untracked.length > 0) console.log('');
+
+  if (report.rows.length === 0) {
+    console.log('no skills or sub-agents to check; add docs with --also <path>');
+    return 0;
+  }
+
+  const width = Math.max(...report.rows.map((row) => row.file.length));
+  for (const row of report.rows) {
+    const last = row.last ? `last ${row.last}` : 'never';
+    console.log(`${row.file.padEnd(width)}  ${row.opened}/${report.sessions}  ${last}`);
+  }
+
+  printNeverOpened(report, ledger);
+  return 0;
+}
+
+// Like the encode block: the files to look at, with what pruning them would remove.
+function printNeverOpened(report, ledger) {
+  if (report.never.length === 0) return;
+
+  const since = report.first ? ` since ${report.first}` : '';
+  console.log(`\nnever opened (${report.never.length}) in ${report.sessions} session(s)${since}: nothing loaded these, so nothing in them is doing work`);
+
+  for (const file of report.never) {
+    if (!ledger) {
+      console.log(file);
+      continue;
+    }
+    const rules = ledger.rules.filter((rule) => rule.status === 'active' && rule.source === file).length;
+    console.log(`${file}  ${rules} rule(s)`);
+  }
+
+  if (!ledger) console.log('no ledger to count their rules: run `verderer scan`');
 }
 
 function cmdCheckpoint(dir, modelId) {

@@ -22,6 +22,7 @@ npx verderer verdict 9f2c encode --evidence "ablated run used require()" --check
                                          # the rule should become a check: name it
 npx verderer probe 9f2c --task "add a user store module"
                                          # run the task with and without the rule, three pairs, judge each
+npx verderer usage --also docs           # which skills, sub-agents and docs sessions never opened
 ```
 
 `scan` reads `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` at the root, sub-agents in `.claude/agents/*.md`, skills in `.claude/skills/*/SKILL.md`, and Cursor rules in `.cursor/rules/` (`.md` and `.mdc`). A symlinked harness (`AGENTS.md → CLAUDE.md`) counts once, and a rule repeated across files is one ledger entry, carried by the first file that has it.
@@ -114,6 +115,32 @@ re-running 1 stale inquest(s) on claude-fable-5-1
 ```
 
 Stale rules with no saved task are listed with the `probe` command to run once by hand.
+
+## Files nobody opened
+
+Skills and sub-agents load only when something calls them. One that no session ever loaded can't be changing anything, and you don't need a probe to find it: the Claude Code session logs already say. `verderer usage` reads every log for the repo (`~/.claude/projects/<repo>/`, sub-agent logs included) and counts, per file, the sessions that opened it:
+
+- **a skill** — called with the `Skill` tool, run as a slash command, or any file in its folder read
+- **a sub-agent** — started by name (`Agent` or `Task`), or its file read
+- **`--also <path>`** — a doc or a folder of markdown files (`docs/`, an architecture note), opened only when a session read it
+
+Root files like `CLAUDE.md` load every session, so they aren't counted. Cursor rules aren't tracked: Cursor writes no Claude Code logs.
+
+```
+36 session(s) read, 2026-07-16 to 2026-12-04
+
+always loaded, so not counted: CLAUDE.md
+
+.claude/skills/deploy/SKILL.md    9/36  last 2026-12-04
+.claude/agents/reviewer.md        3/36  last 2026-11-18
+docs/architecture.md              1/36  last 2026-08-02
+.claude/agents/migrator.md        0/36  never
+
+never opened (1) in 36 session(s) since 2026-07-16: nothing loaded these, so nothing in them is doing work
+.claude/agents/migrator.md  4 rule(s)
+```
+
+It only reads: no ledger write, no harness edit. Never opened in the logs you have is a strong hint, not a verdict. A skill for a quarterly release can sit unopened for months and still earn its place, and logs on another machine don't count here.
 
 ## The ledger
 
