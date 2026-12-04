@@ -39,7 +39,34 @@ test('judgeRuns asks for a structured verdict with no tools, in an empty directo
   assert.deepEqual(call.args.slice(0, 2), ['--tools', '']);
 
   const schema = JSON.parse(call.args[call.args.indexOf('--json-schema') + 1]);
-  assert.deepEqual(schema.properties.result.enum, ['dead', 'derivable', 'needed', 'inconclusive']);
+  assert.deepEqual(schema.properties.result.enum, ['dead', 'derivable', 'needed', 'encode', 'inconclusive']);
+  assert.deepEqual(schema.properties.check, { type: 'string' });
+});
+
+test('judgeRuns passes on the check an encode proposal names', async () => {
+  const runner = async () => ({ structured: { result: 'encode', evidence: 'ablated wrote userStore.js.', check: ' eslint unicorn/filename-case ' }, cost: 0.02, error: null });
+
+  const judgment = await judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner });
+
+  assert.deepEqual(judgment, { result: 'encode', evidence: 'ablated wrote userStore.js.', check: 'eslint unicorn/filename-case', cost: 0.02 });
+});
+
+test('an encode proposal without a check falls back to needed', async () => {
+  for (const check of [undefined, '  ']) {
+    const runner = async () => ({ structured: { result: 'encode', evidence: 'ablated wrote userStore.js.', check }, cost: 0.02, error: null });
+
+    const judgment = await judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner });
+
+    assert.deepEqual(judgment, { result: 'needed', evidence: 'ablated wrote userStore.js.', cost: 0.02 });
+  }
+});
+
+test('a check on any other verdict is dropped', async () => {
+  const runner = async () => ({ structured: { result: 'dead', evidence: 'both used kebab-case.', check: 'eslint' }, cost: 0.02, error: null });
+
+  const judgment = await judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner });
+
+  assert.deepEqual(judgment, { result: 'dead', evidence: 'both used kebab-case.', cost: 0.02 });
 });
 
 test('judgeRuns is inconclusive without asking when a run failed', async () => {
@@ -67,6 +94,7 @@ test('judgePrompt carries the rule, task and both runs, and truncates huge diffs
   assert.match(prompt, /Add a user store module/);
   assert.match(prompt, /<control_run>[\s\S]*user-store\.js[\s\S]*<\/control_run>/);
   assert.match(prompt, /<ablated_run>[\s\S]*userStore\.js[\s\S]*<\/ablated_run>/);
+  assert.match(prompt, /- encode: needed, and the break is one a mechanical check could catch/);
 
   const huge = judgePrompt({ rule, task, arms: { ...arms, ablated: arm('x'.repeat(50000)) } });
   assert.match(huge, /\[diff truncated\]/);

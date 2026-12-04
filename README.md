@@ -18,6 +18,8 @@ npx verderer status                      # active/retired rules, provenance, ver
 npx verderer checkpoint --model <id>     # record the model by hand (tools without an adapter)
 npx verderer verdict 9f2c dead --evidence "derived it from neighboring code"
                                          # record an inquest (id prefix is enough)
+npx verderer verdict 9f2c encode --evidence "ablated run used require()" --check "eslint import/no-commonjs"
+                                         # the rule should become a check: name it
 npx verderer probe 9f2c --task "add a user store module"
                                          # run the task with and without the rule, judge the diffs
 ```
@@ -48,7 +50,7 @@ Probes run on Claude Code, so a ledger whose model was detected from Codex sessi
 
 Pick a task that forces the decision the rule is about: for "name files in kebab-case", ask for a new module. Each run is capped by `--budget` (USD, default 2), edits are auto-accepted, and only project settings load, so a copy of the rule in `~/.claude/CLAUDE.md` can't leak into the ablated run. Probe sessions aren't saved, so they never count toward model detection.
 
-Then a judge (same model, no tools, nothing but the rule, the task and both runs) proposes a verdict with a sentence of evidence. It answers **inconclusive** when the control run broke the rule too or a run failed: the task tested nothing, so try a sharper one.
+Then a judge (same model, no tools, nothing but the rule, the task and both runs) proposes a verdict with a sentence of evidence. It answers **inconclusive** when the control run broke the rule too or a run failed: the task tested nothing, so try a sharper one. It proposes **encode** only when the ablated run broke the rule and a lint, test, type or hook could have caught the break, and it names that check; an encode with no check counts as needed.
 
 ```
 judge · $0.02: needed
@@ -58,7 +60,7 @@ read the diffs in the report, then record it (or overrule it):
   verderer verdict 25a4806f needed --evidence 'probe: The control run created … (.claude/verderer-probes/…)'
 ```
 
-Pass `--record` to save the proposal as the verdict directly. Either way nothing touches the harness: pruning stays your call.
+For encode, the ready command carries the judge's check as `--check`. Pass `--record` to save the proposal as the verdict directly. Either way nothing touches the harness: pruning stays your call.
 
 Diffs, results, costs and the judgment go to `.claude/verderer-probes/<id>/<timestamp>.json`; the worktrees are removed unless you pass `--keep`.
 
@@ -109,9 +111,19 @@ Stale rules with no saved task are listed with the `probe` command to run once b
 }
 ```
 
-Verdicts are three-valued on purpose: **dead** (the model does it unaided), **derivable** (unaided but an expensive miss — keeping it is cheap insurance), **needed**. Blast radius is a judgment call, so verderer reports and you decide; it never auto-deletes a rule.
+Four verdicts: **dead** (the model does it unaided), **derivable** (unaided but an expensive miss — keeping it is cheap insurance), **needed**, and **encode** (needed, but a mechanical check could enforce it, so the rule should become that check). Blast radius is a judgment call, so verderer reports and you decide; it never auto-deletes a rule.
 
 `verderer verdict` records one: it stamps today's date, the ledger's current model and the rule's wording, so a model change or a rewording flags it as stale. Evidence is required.
+
+An encode verdict also needs `--check`: the lint rule, test, type, hook or CI step that would enforce the rule. It is stored on the verdict (`"check": "eslint import/no-commonjs"`) and `status` lists every encode rule at the end, as a to-do:
+
+```
+to encode (1): write the check; once it fails on a real violation, the rule can go
+9f2c01ab34de  ESM only; imports use `.js` extensions even in TS source.
+  check: eslint import/extensions with "always" on src/
+```
+
+Verderer doesn't write the check, and it doesn't remove the rule. Like needed, an encode verdict goes stale when the model changes: it says the model broke the rule without the text, and a newer model may not. A re-probe can turn it into dead and take it off the list.
 
 ## Roadmap
 

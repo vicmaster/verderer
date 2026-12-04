@@ -125,6 +125,17 @@ test('a conclusive probe keeps its task on the rule; an inconclusive one does no
   assert.equal(ruleIn(TESTS_RULE).probe, undefined);
 });
 
+test('an encode judgment keeps its check in the report and its task on the rule', async (t) => {
+  const dir = repoWithLedger(t);
+  const encode = async () => ({ result: 'encode', evidence: 'ablated wrote userStore.js', check: 'eslint unicorn/filename-case', cost: 0.1 });
+
+  const { report, path } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runner: kebabAgent([]), judge: encode });
+
+  assert.equal(report.judge.check, 'eslint unicorn/filename-case');
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).judge.check, 'eslint unicorn/filename-case');
+  assert.equal(loadLedger(dir).rules.find((r) => r.id === KEBAB_RULE).probe.task, 'add a user store module');
+});
+
 test('staleQueue splits stale verdicts by whether a saved task can re-run them', () => {
   const verdict = { result: 'needed', model: 'claude-old', evidence: 'x' };
   const ledger = {
@@ -134,12 +145,13 @@ test('staleQueue splits stale verdicts by whether a saved task can re-run them',
       { id: 'b', status: 'active', lastVerdict: verdict },
       { id: 'c', status: 'active', lastVerdict: { ...verdict, model: 'claude-new' }, probe: { task: 'do c' } },
       { id: 'd', status: 'retired', lastVerdict: verdict, probe: { task: 'do d' } },
+      { id: 'e', status: 'active', lastVerdict: { ...verdict, result: 'encode', check: 'a lint' }, probe: { task: 'do e' } },
     ],
   };
 
   const { runnable, missing } = staleQueue(ledger);
 
-  assert.deepEqual(runnable.map((r) => r.id), ['a']);
+  assert.deepEqual(runnable.map((r) => r.id), ['a', 'e']);
   assert.deepEqual(missing.map((r) => r.id), ['b']);
 });
 

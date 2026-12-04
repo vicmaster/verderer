@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeScan, staleVerdicts, staleReason, recordVerdict, setProbeTask } from '../src/ledger.js';
+import { mergeScan, staleVerdicts, staleReason, recordVerdict, setProbeTask, encodeQueue } from '../src/ledger.js';
 
 const rule = (id, text) => ({ id, text, source: 'CLAUDE.md', section: 'Conventions', line: 1 });
 
@@ -180,4 +180,55 @@ test('an unrelated swap still retires the old rule and adds the new one', () => 
 
   assert.deepEqual(counts, { active: 0, added: 1, reworded: 0, retired: 1 });
   assert.deepEqual(ledger.rules.map((r) => [r.id, r.status]), [['other', 'active'], ['old', 'retired']]);
+});
+
+test('recordVerdict stores the check of an encode verdict', () => {
+  const { rule: encoded } = recordVerdict(judged(), '9f2c', 'encode', { evidence: 'ablated used require', check: ' eslint import/no-commonjs ', today: '2026-12-04' });
+
+  assert.deepEqual(encoded.lastVerdict, {
+    date: '2026-12-04',
+    result: 'encode',
+    model: 'claude-fable-5-1',
+    evidence: 'ablated used require',
+    check: 'eslint import/no-commonjs',
+    ruleId: '9f2c01ab34de',
+  });
+});
+
+test('an encode verdict needs a named check, and only encode takes one', () => {
+  assert.throws(() => recordVerdict(judged(), '9f2c', 'encode', { evidence: 'x' }), /encode verdict needs --check/);
+  assert.throws(() => recordVerdict(judged(), '9f2c', 'encode', { evidence: 'x', check: '  ' }), /encode verdict needs --check/);
+  assert.throws(() => recordVerdict(judged(), '9f2c', 'needed', { evidence: 'x', check: 'eslint' }), /--check goes only with an encode verdict/);
+});
+
+test('an encode verdict goes stale on a model change and on a rewording', () => {
+  const encoded = { ...known, lastVerdict: { ...verdict, result: 'encode', check: 'eslint import/extensions', model: 'claude-fable-5' } };
+
+  assert.equal(staleReason(encoded, 'claude-fable-5-1'), 'judged on claude-fable-5');
+  assert.deepEqual(staleVerdicts(ledgerWith(encoded)).map((r) => r.id), ['old']);
+
+  const { ledger } = mergeScan(ledgerWith(encoded), [rule('new', 'ESM only')], { today: '2026-11-04' });
+  assert.equal(staleReason(ledger.rules[0], 'claude-fable-5-1'), 'judged an earlier wording');
+});
+
+test('encodeQueue lists active rules judged encode', () => {
+  const encode = { ...verdict, result: 'encode', check: 'a lint' };
+  const ledger = ledgerWith(
+    { ...known, id: 'a', status: 'active', lastVerdict: encode },
+    { ...known, id: 'b', status: 'active', lastVerdict: verdict },
+    { ...known, id: 'c', status: 'retired', lastVerdict: encode },
+    { ...known, id: 'd', status: 'active', lastVerdict: null },
+  );
+
+  assert.deepEqual(encodeQueue(ledger).map((r) => r.id), ['a']);
+});
+
+test('a ledger written by 0.9.0 still reads: verdicts without a check stay valid', () => {
+  const legacy = ledgerWith({ ...known, id: 'old', lastVerdict: verdict });
+
+  assert.equal(staleVerdicts(legacy).length, 0);
+  assert.deepEqual(encodeQueue(legacy), []);
+
+  const { ledger } = recordVerdict(legacy, 'old', 'encode', { evidence: 'x', check: 'a test' });
+  assert.equal(ledger.rules[0].lastVerdict.check, 'a test');
 });

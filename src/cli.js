@@ -1,7 +1,7 @@
 import { resolve, relative } from 'node:path';
 import { scan } from './scan.js';
 import { probe, staleQueue } from './probe.js';
-import { loadLedger, saveLedger, ledgerPath, staleVerdicts, staleReason, recordVerdict, isoToday } from './ledger.js';
+import { loadLedger, saveLedger, ledgerPath, staleVerdicts, staleReason, recordVerdict, encodeQueue, isoToday } from './ledger.js';
 
 const HELP = `verderer — a rule ledger for AI agent harnesses
 
@@ -9,8 +9,10 @@ Usage:
   verderer scan [dir]                    inventory harness rules into .claude/verderer.json
   verderer status [dir]                  show the ledger: active/retired rules, provenance, verdicts
   verderer checkpoint [dir] --model <id> record the model by hand (for tools without a detection adapter)
-  verderer verdict <id> <result> [dir] --evidence <text>
-                                         record an inquest: dead | derivable | needed (id prefix is enough)
+  verderer verdict <id> <result> [dir] --evidence <text> [--check <text>]
+                                         record an inquest: dead | derivable | needed | encode
+                                         (id prefix is enough; encode needs --check, the lint,
+                                         test, type or hook that would enforce the rule)
   verderer probe <id> [dir] --task <text> [--budget <usd>] [--keep] [--record]
                                          run the task with and without the rule, on the
                                          ledger's model, in two throwaway worktrees; a judge
@@ -34,6 +36,7 @@ export async function run(argv) {
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--model') flags.model = argv[++i];
     else if (argv[i] === '--evidence') flags.evidence = argv[++i];
+    else if (argv[i] === '--check') flags.check = argv[++i];
     else if (argv[i] === '--task') flags.task = argv[++i];
     else if (argv[i] === '--budget') flags.budget = Number(argv[++i]);
     else if (argv[i] === '--keep') flags.keep = true;
@@ -54,7 +57,7 @@ export async function run(argv) {
       return cmdCheckpoint(dir, flags.model);
     case 'verdict': {
       const [id, result, dirArg] = args;
-      return cmdVerdict(resolve(dirArg ?? '.'), id, result, flags.evidence);
+      return cmdVerdict(resolve(dirArg ?? '.'), id, result, flags);
     }
     case 'probe': {
       if (flags.stale) return cmdProbeStale(dir, flags);
@@ -124,7 +127,20 @@ function cmdStatus(dir) {
     console.log(`  ${rule.section ? rule.section + ' · ' : ''}${truncate(rule.text, 100)}`);
   }
 
+  printEncodeQueue(ledger);
   return 0;
+}
+
+// encode verdicts are a to-do list, so they get their own block at the end.
+function printEncodeQueue(ledger) {
+  const queue = encodeQueue(ledger);
+  if (queue.length === 0) return;
+
+  console.log(`\nto encode (${queue.length}): write the check; once it fails on a real violation, the rule can go`);
+  for (const rule of queue) {
+    console.log(`${rule.id}  ${truncate(rule.text, 80)}`);
+    console.log(`  check: ${rule.lastVerdict.check}`);
+  }
 }
 
 function cmdCheckpoint(dir, modelId) {
@@ -147,7 +163,7 @@ function cmdCheckpoint(dir, modelId) {
   return 0;
 }
 
-function cmdVerdict(dir, id, result, evidence) {
+function cmdVerdict(dir, id, result, { evidence, check }) {
   const prior = loadLedger(dir);
 
   if (prior.rules.length === 0) {
@@ -156,14 +172,15 @@ function cmdVerdict(dir, id, result, evidence) {
   }
 
   try {
-    const { ledger, rule } = recordVerdict(prior, id, result, { evidence });
+    const { ledger, rule } = recordVerdict(prior, id, result, { evidence, check });
     saveLedger(dir, ledger);
     console.log(`${rule.id}  ${result} on ${rule.lastVerdict.model}`);
     console.log(`  ${truncate(rule.text, 100)}`);
+    if (check) console.log(`  check: ${rule.lastVerdict.check}`);
     return 0;
   } catch (err) {
     console.error(err.message);
-    console.error('usage: verderer verdict <id> <dead|derivable|needed> [dir] --evidence <text>');
+    console.error('usage: verderer verdict <id> <dead|derivable|needed|encode> [dir] --evidence <text> [--check <text>]');
     return 1;
   }
 }
@@ -200,7 +217,9 @@ async function cmdProbe(dir, id, { task, budget, keep, record }) {
   const { judge } = report;
   const judgeCost = judge.cost === null ? '' : ` · $${judge.cost.toFixed(2)}`;
   console.log(`judge${judgeCost}: ${judge.result}`);
-  console.log(`${indent(judge.evidence)}\n`);
+  console.log(indent(judge.evidence));
+  if (judge.check) console.log(`  check: ${judge.check}`);
+  console.log('');
 
   if (worktrees) console.log(`worktrees kept: ${worktrees.control}  ${worktrees.ablated}`);
   console.log(`report: ${path}\n`);
@@ -241,7 +260,8 @@ async function cmdProbeStale(dir, { task, budget, record }) {
     try {
       const { report, path } = await probe(dir, rule.id, { task: rule.probe.task, budget });
       console.log(`  was ${rule.lastVerdict.result} (${reason}) · now ${report.judge.result} · $${probeCost(report).toFixed(2)}`);
-      console.log(`${indent(report.judge.evidence)}`);
+      console.log(indent(report.judge.evidence));
+      if (report.judge.check) console.log(`  check: ${report.judge.check}`);
       conclude(dir, report, path, record);
     } catch (err) {
       console.log(`  error: ${err.message}`);
@@ -261,7 +281,7 @@ async function cmdProbeStale(dir, { task, budget, record }) {
 }
 
 // What to do with a judgment: nothing, a ready command, or record it.
-function conclude(dir, report, path, record) {
+export function conclude(dir, report, path, record) {
   const { judge } = report;
 
   if (judge.result === 'inconclusive') {
@@ -270,14 +290,16 @@ function conclude(dir, report, path, record) {
   }
 
   const evidence = `probe: ${judge.evidence} (${relative(dir, path)})`;
+  const { check } = judge;
 
   if (!record) {
+    const checkFlag = check ? ` --check ${shellQuote(check)}` : '';
     console.log('  read the diffs in the report, then record it (or overrule it):');
-    console.log(`  verderer verdict ${report.rule.id.slice(0, 8)} ${judge.result} --evidence ${shellQuote(evidence)}`);
+    console.log(`  verderer verdict ${report.rule.id.slice(0, 8)} ${judge.result} --evidence ${shellQuote(evidence)}${checkFlag}`);
     return;
   }
 
-  const { ledger, rule } = recordVerdict(loadLedger(dir), report.rule.id, judge.result, { evidence });
+  const { ledger, rule } = recordVerdict(loadLedger(dir), report.rule.id, judge.result, { evidence, check });
   saveLedger(dir, ledger);
   console.log(`  recorded: ${rule.id} ${judge.result} on ${rule.lastVerdict.model}`);
 }

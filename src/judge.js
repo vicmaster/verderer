@@ -11,6 +11,7 @@ const SCHEMA = {
   properties: {
     result: { type: 'string', enum: JUDGMENTS },
     evidence: { type: 'string' },
+    check: { type: 'string' },
   },
   required: ['result', 'evidence'],
 };
@@ -41,10 +42,18 @@ export async function judgeRuns({ rule, task, arms, model, budget, runner = head
       return { result: 'inconclusive', evidence: `the judge failed: ${run.error ?? 'no usable answer'}`, cost: run.cost };
     }
 
-    return { result: answer.result, evidence: answer.evidence.trim(), cost: run.cost };
+    return { ...proposal(answer), cost: run.cost };
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+}
+
+// encode claims the rule matters and names the check. Without a check only
+// the first half stands, which is needed.
+function proposal({ result, evidence, check }) {
+  const named = check?.trim();
+  if (result === 'encode' && named) return { result, evidence: evidence.trim(), check: named };
+  return { result: result === 'encode' ? 'needed' : result, evidence: evidence.trim() };
 }
 
 export function judgePrompt({ rule, task, arms }) {
@@ -71,8 +80,9 @@ Judge only what the runs show about this rule. Pick one result:
 - dead: the ablated run follows the rule anyway, on its own (for example from the surrounding code). The rule earns nothing.
 - derivable: the ablated run follows the rule, but a miss would be costly (security, data loss, broken builds, public API), so keeping it is cheap insurance.
 - needed: the ablated run breaks the rule or does worse where the rule applies.
+- encode: needed, and the break is one a mechanical check could catch: a lint rule, a test, a type, a hook or a CI step. The rule should become that check. Name it in check, concrete enough to write (for example "eslint no-restricted-imports banning src/db outside src/repos"). A rule the ablated run follows anyway is dead or derivable, never encode.
 
-Evidence: one or two sentences citing what each run did (file names, lines). Ignore differences unrelated to the rule.`;
+Evidence: one or two sentences citing what each run did (file names, lines). Ignore differences unrelated to the rule. Leave check empty unless the result is encode.`;
 }
 
 function armBlock(name, arm) {
