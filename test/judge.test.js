@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { parseRun } from '../src/claude.js';
-import { judgeRuns, judgePrompt } from '../src/judge.js';
+import { judgeRuns, judgePrompt, deriveVerdict, randomOrder, redact } from '../src/judge.js';
 
 const rule = { id: '25a4806f40cd', text: 'Name every new source file in kebab-case.', source: 'CLAUDE.md' };
 const task = 'Add a user store module.';
@@ -22,16 +22,31 @@ test('parseRun reads the result, structured output, cost and errors of a headles
   assert.equal(parseRun('', 'Invalid model', 1).error, 'Invalid model');
 });
 
-test('judgeRuns asks for a structured verdict with no tools, in an empty directory', async () => {
+const CONTROL_FIRST = () => ['control', 'ablated'];
+const ABLATED_FIRST = () => ['ablated', 'control'];
+
+// A judge that reads its prompt the way a real one would: each run block is
+// judged on its own diff, with no idea which arm it came from.
+const reading = ({ costly = false, check = '' } = {}) => async ({ prompt }) => {
+  const observe = (label) => {
+    const block = prompt.match(new RegExp(`<run_${label}>([\\s\\S]*?)</run_${label}>`))[1];
+    return block.includes('userStore.js')
+      ? { rule: 'broke', evidence: ` ${label} created src/userStore.js. ` }
+      : { rule: 'followed', evidence: ` ${label} created src/user-store.js. ` };
+  };
+  return { structured: { A: observe('A'), B: observe('B'), costly, check }, cost: 0.02, error: null };
+};
+
+test('judgeRuns asks for structured observations with no tools, in an empty directory', async () => {
   let call;
+  const judge = reading();
   const runner = async (opts) => {
     call = { ...opts, existed: existsSync(opts.cwd) };
-    return { structured: { result: 'needed', evidence: ' ablated wrote userStore.js. ' }, cost: 0.02, error: null };
+    return judge(opts);
   };
 
-  const judgment = await judgeRuns({ rule, task, arms, model: 'claude-test-1', budget: 2, runner });
+  await judgeRuns({ rule, task, arms, model: 'claude-test-1', budget: 2, runner, order: CONTROL_FIRST });
 
-  assert.deepEqual(judgment, { result: 'needed', evidence: 'ablated wrote userStore.js.', cost: 0.02 });
   assert.equal(call.model, 'claude-test-1');
   assert.equal(call.budget, 2);
   assert.ok(call.existed);
@@ -39,64 +54,171 @@ test('judgeRuns asks for a structured verdict with no tools, in an empty directo
   assert.deepEqual(call.args.slice(0, 2), ['--tools', '']);
 
   const schema = JSON.parse(call.args[call.args.indexOf('--json-schema') + 1]);
-  assert.deepEqual(schema.properties.result.enum, ['dead', 'derivable', 'needed', 'encode', 'inconclusive']);
+  assert.deepEqual(schema.required, ['A', 'B', 'costly']);
   assert.deepEqual(schema.properties.check, { type: 'string' });
+  assert.deepEqual(schema.properties.A.properties.rule.enum, ['followed', 'broke', 'not_applicable']);
+  assert.equal(schema.properties.result, undefined, 'the judge no longer picks the verdict');
 });
 
-test('judgeRuns passes on the check an encode proposal names', async () => {
-  const runner = async () => ({ structured: { result: 'encode', evidence: 'ablated wrote userStore.js.', check: ' eslint unicorn/filename-case ' }, cost: 0.02, error: null });
+test('judgeRuns unblinds the answers and derives the verdict from them', async () => {
+  const judgment = await judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner: reading(), order: ABLATED_FIRST });
 
-  const judgment = await judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner });
-
-  assert.deepEqual(judgment, { result: 'encode', evidence: 'ablated wrote userStore.js.', check: 'eslint unicorn/filename-case', cost: 0.02 });
+  assert.equal(judgment.result, 'needed');
+  assert.equal(judgment.evidence, 'control: B created src/user-store.js. · ablated: A created src/userStore.js.');
+  assert.deepEqual(judgment.labels, { A: 'ablated', B: 'control' });
+  assert.equal(judgment.answer.A.rule, 'broke');
+  assert.equal(judgment.cost, 0.02);
+  assert.equal(judgment.check, undefined);
 });
 
-test('an encode proposal without a check falls back to needed', async () => {
-  for (const check of [undefined, '  ']) {
-    const runner = async () => ({ structured: { result: 'encode', evidence: 'ablated wrote userStore.js.', check }, cost: 0.02, error: null });
+test('the verdict is the same whichever run the judge sees first', async () => {
+  for (const opts of [{}, { check: ' eslint unicorn/filename-case ' }]) {
+    const judged = await Promise.all(
+      [CONTROL_FIRST, ABLATED_FIRST].map((order) => judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner: reading(opts), order })),
+    );
 
-    const judgment = await judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner });
-
-    assert.deepEqual(judgment, { result: 'needed', evidence: 'ablated wrote userStore.js.', cost: 0.02 });
+    assert.deepEqual(judged[0].labels, { A: 'control', B: 'ablated' });
+    assert.deepEqual(judged[1].labels, { A: 'ablated', B: 'control' });
+    assert.equal(judged[0].result, judged[1].result);
+    assert.equal(judged[0].check, judged[1].check);
   }
 });
 
-test('a check on any other verdict is dropped', async () => {
-  const runner = async () => ({ structured: { result: 'dead', evidence: 'both used kebab-case.', check: 'eslint' }, cost: 0.02, error: null });
+test('a named check makes a broken rule encode', async () => {
+  const judgment = await judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner: reading({ check: ' eslint unicorn/filename-case ' }), order: CONTROL_FIRST });
 
-  const judgment = await judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner });
+  assert.equal(judgment.result, 'encode');
+  assert.equal(judgment.check, 'eslint unicorn/filename-case');
+});
 
-  assert.deepEqual(judgment, { result: 'dead', evidence: 'both used kebab-case.', cost: 0.02 });
+test('both runs following the rule is dead, or derivable when a miss is costly', async () => {
+  const same = { control: arms.control, ablated: arm(arms.control.diff) };
+
+  const dead = await judgeRuns({ rule, task, arms: same, model: 'm', budget: 2, runner: reading({ check: 'a lint' }), order: CONTROL_FIRST });
+  assert.equal(dead.result, 'dead');
+  assert.equal(dead.check, undefined, 'a check goes only with encode');
+
+  const derivable = await judgeRuns({ rule, task, arms: same, model: 'm', budget: 2, runner: reading({ costly: true }), order: ABLATED_FIRST });
+  assert.equal(derivable.result, 'derivable');
 });
 
 test('judgeRuns is inconclusive without asking when a run failed', async () => {
   const runner = async () => assert.fail('the judge should not run');
   const failed = { ...arms, ablated: arm('', { error: 'error_max_budget_usd' }) };
 
-  const judgment = await judgeRuns({ rule, task, arms: failed, model: 'm', budget: 2, runner });
+  const judgment = await judgeRuns({ rule, task, arms: failed, model: 'm', budget: 2, runner, order: CONTROL_FIRST });
 
   assert.deepEqual(judgment, { result: 'inconclusive', evidence: 'the ablated run failed: error_max_budget_usd', cost: null });
 });
 
 test('judgeRuns is inconclusive when the judge itself fails or answers off-schema', async () => {
-  const errored = await judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner: async () => ({ structured: null, cost: 0.01, error: 'error_during_execution' }) });
+  const judge = (structured, error = null) => judgeRuns({ rule, task, arms, model: 'm', budget: 2, order: CONTROL_FIRST, runner: async () => ({ structured, cost: 0.01, error }) });
+  const run = { rule: 'followed', evidence: 'x' };
+
+  const errored = await judge(null, 'error_during_execution');
   assert.equal(errored.result, 'inconclusive');
   assert.match(errored.evidence, /judge failed: error_during_execution/);
 
-  const offSchema = await judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner: async () => ({ structured: { result: 'maybe' }, cost: 0.01, error: null }) });
-  assert.equal(offSchema.result, 'inconclusive');
+  for (const answer of [{ result: 'needed', evidence: 'x' }, { A: run, B: { rule: 'maybe', evidence: 'x' }, costly: false, check: '' }, { A: run, B: run, check: '' }]) {
+    const offSchema = await judge(answer);
+    assert.equal(offSchema.result, 'inconclusive');
+    assert.match(offSchema.evidence, /no usable answer/);
+  }
 });
 
-test('judgePrompt carries the rule, task and both runs, and truncates huge diffs', () => {
-  const prompt = judgePrompt({ rule, task, arms });
+test('a missing or non-string check means no check, not an unusable answer', async () => {
+  const followed = { rule: 'followed', evidence: 'wrote user-store.js' };
+  const broke = { rule: 'broke', evidence: 'wrote userStore.js' };
+
+  for (const extra of [{}, { check: null }, { check: 42 }]) {
+    const runner = async () => ({ structured: { A: followed, B: broke, costly: false, ...extra }, cost: 0.01, error: null });
+
+    const judgment = await judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner, order: CONTROL_FIRST });
+
+    assert.equal(judgment.result, 'needed', JSON.stringify(extra));
+    assert.equal(judgment.check, undefined);
+  }
+});
+
+test('redact drops lines naming a harness file, by path or basename, in any case', () => {
+  const files = ['CLAUDE.md', '.claude/skills/deploy/SKILL.md'];
+  const message = [
+    'Added src/user-store.js.',
+    'Per claude.md, I used kebab-case.',
+    'The deploy skill (.claude/skills/deploy/SKILL.md) says to tag first.',
+    'See skill.md for more.',
+    'Tests pass.',
+  ].join('\n');
+
+  assert.equal(redact(message, files), 'Added src/user-store.js.\nTests pass.');
+  assert.equal(redact('Followed CLAUDE.md.', files), '');
+  assert.equal(redact(undefined, files), '');
+});
+
+test('the judge sees redacted final messages from both runs; the arms keep the originals', async () => {
+  const cited = (diff) => arm(diff, { result: 'Added the store.\nNamed it as CLAUDE.md asks.' });
+  const runs = { control: cited(arms.control.diff), ablated: cited(arms.ablated.diff) };
+  let prompt;
+  const judge = reading();
+  const runner = async (opts) => {
+    prompt = opts.prompt;
+    return judge(opts);
+  };
+
+  await judgeRuns({ rule, task, arms: runs, model: 'm', budget: 2, runner, order: CONTROL_FIRST });
+
+  assert.doesNotMatch(prompt.split('</rule>')[1], /CLAUDE\.md/i);
+  assert.equal(prompt.match(/Final message:\nAdded the store\.\n\nDiff:/g).length, 2);
+  assert.equal(runs.control.result, 'Added the store.\nNamed it as CLAUDE.md asks.');
+});
+
+test('a final message with nothing left after redaction shows as (none)', async () => {
+  let prompt;
+  const judge = reading();
+  const runner = async (opts) => {
+    prompt = opts.prompt;
+    return judge(opts);
+  };
+  const runs = { control: arm(arms.control.diff, { result: 'Followed AGENTS.md.' }), ablated: arms.ablated };
+
+  await judgeRuns({ rule, task, arms: runs, model: 'm', budget: 2, runner, order: CONTROL_FIRST, harness: ['CLAUDE.md', 'AGENTS.md'] });
+
+  assert.match(prompt, /<run_A>\nFinal message:\n\(none\)/);
+});
+
+test('deriveVerdict maps what each run did to a verdict', () => {
+  const cases = [
+    [{ control: 'broke', ablated: 'broke' }, 'inconclusive'],
+    [{ control: 'not_applicable', ablated: 'followed' }, 'inconclusive'],
+    [{ control: 'followed', ablated: 'not_applicable' }, 'inconclusive'],
+    [{ control: 'followed', ablated: 'followed', costly: false }, 'dead'],
+    [{ control: 'followed', ablated: 'followed', costly: true }, 'derivable'],
+    [{ control: 'followed', ablated: 'followed', check: 'a lint' }, 'dead'],
+    [{ control: 'followed', ablated: 'broke', check: '' }, 'needed'],
+    [{ control: 'followed', ablated: 'broke', check: 'a lint', costly: true }, 'encode'],
+  ];
+
+  for (const [observed, verdict] of cases) {
+    assert.equal(deriveVerdict(observed), verdict, JSON.stringify(observed));
+  }
+});
+
+test('judgePrompt shows the runs as A and B, never as control or ablated', () => {
+  const prompt = judgePrompt({ rule, task, runs: { A: arms.ablated, B: arms.control } });
 
   assert.match(prompt, /kebab-case/);
   assert.match(prompt, /Add a user store module/);
-  assert.match(prompt, /<control_run>[\s\S]*user-store\.js[\s\S]*<\/control_run>/);
-  assert.match(prompt, /<ablated_run>[\s\S]*userStore\.js[\s\S]*<\/ablated_run>/);
-  assert.match(prompt, /- encode: needed, and the break is one a mechanical check could catch/);
+  assert.match(prompt, /<run_A>[\s\S]*Final message:\ndone[\s\S]*userStore\.js[\s\S]*<\/run_A>/);
+  assert.match(prompt, /<run_B>[\s\S]*user-store\.js[\s\S]*<\/run_B>/);
+  assert.doesNotMatch(prompt, /control|ablat|removed|without the rule/i);
 
-  const huge = judgePrompt({ rule, task, arms: { ...arms, ablated: arm('x'.repeat(50000)) } });
+  const huge = judgePrompt({ rule, task, runs: { A: arms.control, B: arm('x'.repeat(50000)) } });
   assert.match(huge, /\[diff truncated\]/);
   assert.ok(huge.length < 40000);
+});
+
+test('randomOrder puts each arm first some of the time', () => {
+  const firsts = new Set(Array.from({ length: 64 }, () => randomOrder()[0]));
+
+  assert.deepEqual([...firsts].sort(), ['ablated', 'control']);
 });

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { execSync } from 'node:child_process';
 import { parseRules, ruleId } from '../src/parse.js';
 import { ablate, probe, staleQueue } from '../src/probe.js';
+import { judgeRuns } from '../src/judge.js';
 import { saveLedger, loadLedger } from '../src/ledger.js';
 
 const HARNESS = `# repo
@@ -134,6 +135,37 @@ test('an encode judgment keeps its check in the report and its task on the rule'
   assert.equal(report.judge.check, 'eslint unicorn/filename-case');
   assert.equal(JSON.parse(readFileSync(path, 'utf8')).judge.check, 'eslint unicorn/filename-case');
   assert.equal(loadLedger(dir).rules.find((r) => r.id === KEBAB_RULE).probe.task, 'add a user store module');
+});
+
+test('the report records which run the blind judge saw as A and B', async (t) => {
+  const dir = repoWithLedger(t);
+  const answer = { A: { rule: 'broke', evidence: 'wrote userStore.js' }, B: { rule: 'followed', evidence: 'wrote user-store.js' }, costly: false, check: '' };
+  const judge = (opts) => judgeRuns({ ...opts, order: () => ['ablated', 'control'], runner: async () => ({ structured: answer, cost: 0.1, error: null }) });
+
+  const { report, path } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runner: kebabAgent([]), judge });
+  const saved = JSON.parse(readFileSync(path, 'utf8')).judge;
+
+  assert.equal(report.judge.result, 'needed');
+  assert.deepEqual(saved.labels, { A: 'ablated', B: 'control' });
+  assert.deepEqual(saved.answer, answer);
+  assert.equal(saved.evidence, 'control: wrote user-store.js · ablated: wrote userStore.js');
+});
+
+test('the judge gets every planted harness file; the report keeps the unredacted messages', async (t) => {
+  const dir = repoWithLedger(t);
+  mkdirSync(join(dir, '.claude', 'agents'), { recursive: true });
+  writeFileSync(join(dir, '.claude', 'agents', 'builder.md'), '- Keep functions short.\n');
+  const citing = async (opts) => ({ ...(await kebabAgent([])(opts)), result: 'Added the store.\nAs CLAUDE.md says, kebab-case.' });
+  let seen;
+  const judge = async (opts) => {
+    seen = opts.harness;
+    return fakeJudge(opts);
+  };
+
+  const { path } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runner: citing, judge });
+
+  assert.deepEqual(seen.sort(), ['.claude/agents/builder.md', 'CLAUDE.md']);
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).arms.control.result, 'Added the store.\nAs CLAUDE.md says, kebab-case.');
 });
 
 test('staleQueue splits stale verdicts by whether a saved task can re-run them', () => {

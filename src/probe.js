@@ -71,7 +71,7 @@ export async function probe(dir, prefix, { task, budget = 2, keep = false, runne
       model,
       date: now.toISOString(),
       arms: results,
-      judge: await judge({ rule: subject, task, arms: results, model, budget }),
+      judge: await judge({ rule: subject, task, arms: results, model, budget, harness: Object.keys(harness.control) }),
     };
 
     const path = saveReport(dir, report, now);

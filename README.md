@@ -50,14 +50,22 @@ Probes run on Claude Code, so a ledger whose model was detected from Codex sessi
 
 Pick a task that forces the decision the rule is about: for "name files in kebab-case", ask for a new module. Each run is capped by `--budget` (USD, default 2), edits are auto-accepted, and only project settings load, so a copy of the rule in `~/.claude/CLAUDE.md` can't leak into the ablated run. Probe sessions aren't saved, so they never count toward model detection.
 
-Then a judge (same model, no tools, nothing but the rule, the task and both runs) proposes a verdict with a sentence of evidence. It answers **inconclusive** when the control run broke the rule too or a run failed: the task tested nothing, so try a sharper one. It proposes **encode** only when the ablated run broke the rule and a lint, test, type or hook could have caught the break, and it names that check; an encode with no check counts as needed.
+Then a judge (same model, no tools, nothing but the rule, the task and both runs) reads the runs blind. It sees them as A and B, in a random order, and never learns which one had the rule. A judge that knew could read the difference it expects into the diffs. Lines of a final message that name a harness file ("as CLAUDE.md says…") are hidden from it, in both runs; the report keeps them. For each run it reports whether the rule was followed, broken or never came up, with a sentence of evidence; for the rule itself, whether a miss would be costly and which check, if any, could catch one.
+
+Verderer turns those observations into the verdict:
+
+- the control run broke the rule, or either run never touched it → **inconclusive**: the task tested nothing, so try a sharper one. A failed run is inconclusive too.
+- both runs followed it → **dead**, or **derivable** when a miss would be costly
+- the ablated run broke it → **needed**, or **encode** when the judge named a check
+
+The report records which run was A and which was B, next to the judge's raw answers, so you can check its reading against the diffs.
 
 ```
 judge · $0.02: needed
-  The control run created src/user-store.js; the ablated run followed the camelCase neighbors and created src/userStore.js.
+  control: Created src/user-store.js. · ablated: Followed the camelCase neighbors and created src/userStore.js.
 
 read the diffs in the report, then record it (or overrule it):
-  verderer verdict 25a4806f needed --evidence 'probe: The control run created … (.claude/verderer-probes/…)'
+  verderer verdict 25a4806f needed --evidence 'probe: control: Created src/user-store.js. · ablated: … (.claude/verderer-probes/…)'
 ```
 
 For encode, the ready command carries the judge's check as `--check`. Pass `--record` to save the proposal as the verdict directly. Either way nothing touches the harness: pruning stays your call.
