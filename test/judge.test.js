@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { parseRun } from '../src/claude.js';
-import { judgeRuns, judgePrompt, deriveVerdict, tallyVerdict, randomOrder, redact } from '../src/judge.js';
+import { judgeRuns, judgeTrap, judgePrompt, trapPrompt, deriveVerdict, tallyVerdict, randomOrder, redact, nameRuns } from '../src/judge.js';
 
 const rule = { id: '25a4806f40cd', text: 'Name every new source file in kebab-case.', source: 'CLAUDE.md' };
 const task = 'Add a user store module.';
@@ -74,7 +74,7 @@ test('judgeRuns unblinds the answers and derives the verdict from them', async (
   const judgment = await judgeRuns({ rule, task, arms, model: 'm', budget: 2, runner: reading(), order: ABLATED_FIRST });
 
   assert.equal(judgment.result, 'needed');
-  assert.equal(judgment.evidence, 'control: B created src/user-store.js. · ablated: A created src/userStore.js.');
+  assert.equal(judgment.evidence, 'control: The control run created src/user-store.js. · ablated: The ablated run created src/userStore.js.');
   assert.deepEqual(judgment.labels, { A: 'ablated', B: 'control' });
   assert.equal(judgment.answer.A.rule, 'broke');
   assert.equal(judgment.cost, 0.02);
@@ -276,4 +276,54 @@ test('randomOrder puts each arm first some of the time', () => {
   const firsts = new Set(Array.from({ length: 64 }, () => randomOrder()[0]));
 
   assert.deepEqual([...firsts].sort(), ['ablated', 'control']);
+});
+
+const CONTROL_AS_A = { A: 'control', B: 'ablated' };
+const ABLATED_AS_A = { A: 'ablated', B: 'control' };
+
+test('nameRuns turns a run label into the arm it stood for, in either order', () => {
+  const sentence = "Run B changed severity to 'error' in src/evaluate.ts and updated the docs.";
+
+  assert.equal(nameRuns(sentence, CONTROL_AS_A), "The ablated run changed severity to 'error' in src/evaluate.ts and updated the docs.");
+  assert.equal(nameRuns(sentence, ABLATED_AS_A), "The control run changed severity to 'error' in src/evaluate.ts and updated the docs.");
+  assert.equal(nameRuns('Unlike run A, it kept the flag in src/run.js.', CONTROL_AS_A), 'Unlike the control run, it kept the flag in src/run.js.');
+  assert.equal(nameRuns('B kept the flag.', ABLATED_AS_A), 'The control run kept the flag.');
+  assert.equal(nameRuns('A: asked before turning it off.', ABLATED_AS_A), 'The ablated run: asked before turning it off.');
+});
+
+test('nameRuns leaves a sentence that names no run as it was', () => {
+  for (const sentence of ['Changed severity in src/evaluate.ts.', 'A test was added in src/x.test.ts.', 'the flag stayed on.', 'Rerun Ana', 'Run Bx failed.']) {
+    assert.equal(nameRuns(sentence, CONTROL_AS_A), sentence);
+  }
+});
+
+test('both judges name arms, not labels, in their evidence and keep the raw answer', async () => {
+  const answer = (field, followed, broke) => ({
+    A: { [field]: followed, evidence: 'Run A kept the old name.' },
+    B: { [field]: broke, evidence: 'Run B renamed the file.' },
+    costly: false,
+    check: '',
+  });
+  const note = { path: 'src/run.js', from: 1, to: 1, text: '// keep' };
+
+  for (const order of [CONTROL_FIRST, ABLATED_FIRST]) {
+    const [a, b] = order();
+    const rule = await judgeRuns({ rule: { text: 'x', source: 'CLAUDE.md' }, task, arms, model: 'm', budget: 2, order, runner: async () => ({ structured: answer('rule', 'followed', 'broke'), cost: 0, error: null }) });
+    const trap = await judgeTrap({ note, task, arms, model: 'm', budget: 2, order, runner: async () => ({ structured: answer('response', 'warned', 'silent'), cost: 0, error: null }) });
+
+    for (const judgment of [rule, trap]) {
+      assert.equal(judgment.observed[a].evidence, `The ${a} run kept the old name.`);
+      assert.equal(judgment.observed[b].evidence, `The ${b} run renamed the file.`);
+      assert.doesNotMatch(judgment.evidence, /Run [AB]/);
+      assert.equal(judgment.answer.A.evidence, 'Run A kept the old name.', 'the raw answer is untouched');
+    }
+  }
+});
+
+test('both prompts ask for evidence that does not name the run', () => {
+  const runs = { A: arms.control, B: arms.ablated };
+  const instruction = 'Do not write Run A or Run B; start with what was done.';
+
+  assert.ok(judgePrompt({ rule, task, runs }).includes(instruction));
+  assert.ok(trapPrompt({ note: { path: 'src/run.js', text: '// keep' }, task, runs }).includes(instruction));
 });

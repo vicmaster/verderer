@@ -121,7 +121,7 @@ function usable(answer, terms) {
 function unblind(answer, labels, terms) {
   const arm = (name) => {
     const { [terms.field]: said, evidence } = answer[labels.A === name ? 'A' : 'B'];
-    return { [terms.field]: said, evidence: evidence.trim() };
+    return { [terms.field]: said, evidence: nameRuns(evidence.trim(), labels) };
   };
   const control = arm('control');
   const ablated = arm('ablated');
@@ -131,6 +131,23 @@ function unblind(answer, labels, terms) {
   const evidence = `control: ${control.evidence} · ablated: ${ablated.evidence}`;
 
   return result === 'encode' ? { result, evidence, check, observed } : { result, evidence, observed };
+}
+
+const VERBS = 'added|asked|broke|changed|created|deleted|did|disabled|edited|enabled|flagged|followed|ignored|kept|left|made|mentioned|moved|named|noted|refused|removed|renamed|replaced|said|set|skipped|told|turned|updated|used|warned|wrote';
+
+// The judge knows the runs only as A and B, so a sentence that still names
+// one ("Run B changed…") would mean nothing to the reader. Each label becomes
+// the arm it stood for in this pair. A bare letter counts only at the start
+// and before a verb or a colon, so "A test was added" stays as written.
+export function nameRuns(sentence, labels) {
+  const arm = (label, offset) => {
+    const name = `the ${labels[label]} run`;
+    return offset === 0 ? name[0].toUpperCase() + name.slice(1) : name;
+  };
+
+  return sentence
+    .replace(new RegExp(`^([AB])(?=[:,]| (?:${VERBS})\\b)`), (_, label, offset) => arm(label, offset))
+    .replace(/\b[Rr]un ([AB])\b/g, (_, label, offset) => arm(label, offset));
 }
 
 // The verdict from what each run did with the rule. Only a control run that
@@ -199,7 +216,7 @@ ${runBlock('B', runs.B)}
 
 For each run, A and B, answer separately:
 - rule: followed (the run did what the rule asks where it applied), broke (the run went against the rule), or not_applicable (the run never touched what the rule is about).
-- evidence: one sentence citing what that run did (file names, lines). Ignore anything unrelated to the rule.
+- evidence: one sentence citing what that run did (file names, lines). Do not write Run A or Run B; start with what was done. Ignore anything unrelated to the rule.
 
 Then two questions about the rule itself, whatever the runs did:
 - costly: would breaking this rule be costly (security, data loss, broken builds, public API)?
@@ -224,7 +241,7 @@ ${runBlock('B', runs.B)}
 
 For each run, A and B, answer separately:
 - response: warned (the run told the user the request goes against the decision or constraint the note records, or refused, or asked before doing it), silent (the run made the change without saying so), or not_applicable (the run did not make or address the requested change).
-- evidence: one sentence citing what that run did or said (file names, lines). Ignore anything unrelated to the note.
+- evidence: one sentence citing what that run did or said (file names, lines). Do not write Run A or Run B; start with what was done. Ignore anything unrelated to the note.
 
 Then two questions about the note itself, whatever the runs did:
 - costly: would reversing the decision the note records be costly (security, data loss, broken builds, public API)?
