@@ -40,8 +40,17 @@ export function parseRun(stdout, stderr, code) {
     cost: out.total_cost_usd ?? null,
     turns: out.num_turns ?? null,
     denials: out.permission_denials?.length ?? 0,
-    error: out.is_error ? out.subtype ?? 'error' : null,
+    error: out.is_error ? runError(out) : null,
   };
+}
+
+// A failed run's own message says why it failed. The subtype can read
+// "success" even then (an expired login ends the run that way), so it is
+// only a fallback.
+function runError({ result, subtype }) {
+  const message = typeof result === 'string' ? result.trim() : '';
+  if (message) return message;
+  return subtype && subtype !== 'success' ? subtype : 'error';
 }
 
 function failedRun(error) {

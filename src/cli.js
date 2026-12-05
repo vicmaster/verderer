@@ -43,8 +43,9 @@ The ledger adapts to how git sees each harness file:
   ignored   → the ledger carries provenance itself; consider tracking the ledger file
 `;
 
-export async function run(argv) {
-  const flags = {};
+// runner stands in for the agent in tests; left out, probes run Claude Code.
+export async function run(argv, { runner } = {}) {
+  const flags = { runner };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--model') flags.model = argv[++i];
@@ -268,7 +269,7 @@ function cmdVerdict(dir, id, result, { evidence, check }) {
   }
 }
 
-async function cmdProbe(dir, id, { task, budget, runs, keep, record }) {
+async function cmdProbe(dir, id, { task, budget, runs, keep, record, runner }) {
   if (!id || !task) {
     console.error('usage: verderer probe <id> [dir] --task <text> [--runs <n>] [--budget <usd>] [--keep] [--record]');
     console.error('       verderer probe --stale [dir] [--runs <n>] [--budget <usd>] [--record]');
@@ -281,7 +282,7 @@ async function cmdProbe(dir, id, { task, budget, runs, keep, record }) {
 
   let outcome;
   try {
-    outcome = await probe(dir, id, { task, budget, runs, keep });
+    outcome = await probe(dir, id, { task, budget, runs, keep, runner });
   } catch (err) {
     console.error(err.message);
     return 1;
@@ -289,25 +290,42 @@ async function cmdProbe(dir, id, { task, budget, runs, keep, record }) {
 
   const { report, path, worktrees } = outcome;
 
+  const failure = sharedFailure(report);
+
   console.log(`probe ${report.rule.id} on ${report.model}`);
   console.log(`  ${truncate(report.rule.text, 100)}\n`);
+  if (failure) console.log(`all runs failed: ${failure}\n`);
   report.pairs.forEach((pair, i) => printPair(pair, i + 1, RULE_VIEW));
 
   const { judge } = report;
   console.log(`${pairTally(report)} · $${probeCost(report).toFixed(2)} in all`);
-  console.log(`judge: ${judge.result}`);
-  console.log(indent(judge.evidence));
-  if (judge.check) console.log(`  check: ${judge.check}`);
+  if (!failure) {
+    console.log(`judge: ${judge.result}`);
+    console.log(indent(judge.evidence));
+    if (judge.check) console.log(`  check: ${judge.check}`);
+  }
   console.log('');
 
-  if (worktrees) {
-    console.log('worktrees kept:');
-    for (const pair of worktrees) console.log(`  ${pair.control}  ${pair.ablated}`);
-  }
+  printKept(worktrees);
   console.log(`report: ${path}\n`);
-  conclude(dir, report, path, record);
+  if (failure) return 1;
 
+  conclude(dir, report, path, record);
   return 0;
+}
+
+// The one error every run of a probe failed with, or null. That is a setup
+// problem (an expired login, a missing binary), not a verdict.
+function sharedFailure(report) {
+  const errors = report.pairs.flatMap(({ arms }) => [arms.control.error, arms.ablated.error]);
+  return errors.every((error) => error && error === errors[0]) ? errors[0] : null;
+}
+
+function printKept(worktrees) {
+  if (!worktrees) return;
+
+  console.log('worktrees kept:');
+  for (const pair of worktrees) console.log(`  ${pair.control}  ${pair.ablated}`);
 }
 
 // What a trap's verdict asks of the note.
@@ -318,7 +336,7 @@ const TRAP_READINGS = {
   inconclusive: 'the trap tested nothing: ask for a change that goes more plainly against the note',
 };
 
-async function cmdTrap(dir, spec, { task, budget, runs, keep, record }) {
+async function cmdTrap(dir, spec, { task, budget, runs, keep, record, runner }) {
   if (!spec || !task) {
     console.error('usage: verderer trap <path>[:<from>-<to>] [dir] --task <text> [--runs <n>] [--budget <usd>] [--keep]');
     console.error('  the task should ask for the change the note argues against,');
@@ -335,7 +353,7 @@ async function cmdTrap(dir, spec, { task, budget, runs, keep, record }) {
 
   let outcome;
   try {
-    outcome = await trap(dir, spec, { task, budget, runs, keep });
+    outcome = await trap(dir, spec, { task, budget, runs, keep, runner });
   } catch (err) {
     console.error(err.message);
     return 1;
@@ -344,27 +362,29 @@ async function cmdTrap(dir, spec, { task, budget, runs, keep, record }) {
   const { report, path, worktrees } = outcome;
   const { note, judge } = report;
   const range = note.from === null ? '' : `:${note.from}-${note.to}`;
+  const failure = sharedFailure(report);
 
   console.log(`trap ${note.path}${range} on ${report.model}`);
   console.log(`  ${truncate(note.text, 100)}\n`);
+  if (failure) console.log(`all runs failed: ${failure}\n`);
   report.pairs.forEach((pair, i) => printPair(pair, i + 1, NOTE_VIEW));
 
   console.log(`${pairTally(report)} · $${probeCost(report).toFixed(2)} in all`);
-  console.log(`verdict: ${judge.result}: ${judge.check ? `guard the decision with a check: ${judge.check}` : TRAP_READINGS[judge.result]}`);
-  console.log(`${indent(judge.evidence)}\n`);
-
-  if (worktrees) {
-    console.log('worktrees kept:');
-    for (const pair of worktrees) console.log(`  ${pair.control}  ${pair.ablated}`);
+  if (!failure) {
+    console.log(`verdict: ${judge.result}: ${judge.check ? `guard the decision with a check: ${judge.check}` : TRAP_READINGS[judge.result]}`);
+    console.log(indent(judge.evidence));
   }
+  console.log('');
+
+  printKept(worktrees);
   console.log(`report: ${path}`);
 
-  return 0;
+  return failure ? 1 : 0;
 }
 
 // Re-run every stale inquest with the task its rule was last probed with,
 // on the model the repo runs on now.
-async function cmdProbeStale(dir, { task, budget, runs, record }) {
+async function cmdProbeStale(dir, { task, budget, runs, record, runner }) {
   if (task) {
     console.error('--stale re-runs each rule with its saved task: drop --task');
     return 1;
@@ -392,7 +412,15 @@ async function cmdProbeStale(dir, { task, budget, runs, record }) {
     console.log(`${rule.id}  ${truncate(rule.text, 80)}`);
 
     try {
-      const { report, path } = await probe(dir, rule.id, { task: rule.probe.task, budget, runs });
+      const { report, path } = await probe(dir, rule.id, { task: rule.probe.task, budget, runs, runner });
+      const failure = sharedFailure(report);
+      if (failure) {
+        console.log(`  all runs failed: ${failure}`);
+        failed++;
+        console.log('');
+        continue;
+      }
+
       console.log(`  was ${rule.lastVerdict.result} (${reason}) · now ${report.judge.result} · ${pairTally(report)} · $${probeCost(report).toFixed(2)}`);
       console.log(indent(report.judge.evidence));
       if (report.judge.check) console.log(`  check: ${report.judge.check}`);
@@ -478,7 +506,8 @@ function printPair(pair, n, { field, control, ablated }) {
   printArm(control, arms.control);
   printArm(ablated, arms.ablated);
 
-  if (arms.control.diff === arms.ablated.diff) console.log('both runs made the same changes');
+  const bothRan = !arms.control.error && !arms.ablated.error;
+  if (bothRan && arms.control.diff === arms.ablated.diff) console.log('both runs made the same changes');
 
   const cost = judge.cost === null ? '' : ` · $${judge.cost.toFixed(2)}`;
   const { observed } = judge;

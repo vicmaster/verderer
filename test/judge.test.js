@@ -22,6 +22,16 @@ test('parseRun reads the result, structured output, cost and errors of a headles
   assert.equal(parseRun('', 'Invalid model', 1).error, 'Invalid model');
 });
 
+test('a failed run reports its own message, never a subtype of success', () => {
+  const expired = JSON.stringify({ is_error: true, subtype: 'success', result: ' Failed to authenticate: OAuth session expired and could not be refreshed\n', total_cost_usd: 0, num_turns: 1 });
+  assert.equal(parseRun(expired, '', 1).error, 'Failed to authenticate: OAuth session expired and could not be refreshed');
+
+  assert.equal(parseRun(JSON.stringify({ is_error: true, subtype: 'error_max_turns' }), '', 1).error, 'error_max_turns');
+  assert.equal(parseRun(JSON.stringify({ is_error: true, subtype: 'success', result: '  ' }), '', 1).error, 'error');
+  assert.equal(parseRun(JSON.stringify({ is_error: true }), '', 1).error, 'error');
+  assert.equal(parseRun(JSON.stringify({ is_error: false, subtype: 'success', result: 'done' }), '', 0).error, null);
+});
+
 const CONTROL_FIRST = () => ['control', 'ablated'];
 const ABLATED_FIRST = () => ['ablated', 'control'];
 

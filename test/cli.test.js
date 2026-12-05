@@ -1,10 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { execSync } from 'node:child_process';
 import { run, conclude } from '../src/cli.js';
 import { saveLedger, loadLedger } from '../src/ledger.js';
+import { parseRun } from '../src/claude.js';
+import { parseRules } from '../src/parse.js';
 
 const rules = [
   { id: '9f2c01ab34de', text: 'ESM only; no require().', source: 'CLAUDE.md', section: 'Conventions', firstSeen: '2026-01-15', status: 'active', lastVerdict: null },
@@ -108,4 +111,78 @@ test('probe refuses a --runs that is not a whole number of 1 or more, before run
     assert.equal(await run(['probe', '--stale', dir, '--runs', runs]), 1);
   }
   assert.match(printed(), /--runs must be a whole number, 1 or more/);
+});
+
+// A git repo with a harness, a commented file and a ledger, ready to probe.
+function probeRepo(t) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'verderer-cli-probe-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  execSync('git init -q && git config user.email t@t && git config user.name t', { cwd: dir });
+  writeFileSync(join(dir, 'CLAUDE.md'), '- Name files in kebab-case.\n');
+  mkdirSync(join(dir, 'src'));
+  writeFileSync(join(dir, 'src', 'run.js'), '// The sandbox stays on.\nexport const sandbox = true;\n');
+  execSync('git add -A && git commit -qm init', { cwd: dir });
+
+  const rules = parseRules('- Name files in kebab-case.\n', 'CLAUDE.md').map((r) => ({ ...r, status: 'active', lastVerdict: null }));
+  saveLedger(dir, { version: 1, model: { id: 'claude-test-1' }, rules });
+  return { dir, id: rules[0].id };
+}
+
+const EXPIRED = 'Failed to authenticate: OAuth session expired and could not be refreshed';
+
+// Every run ends the way an expired login does: one turn, no cost, subtype success.
+const expired = async () => parseRun(JSON.stringify({ is_error: true, subtype: 'success', result: EXPIRED, total_cost_usd: 0, num_turns: 1 }), '', 1);
+
+const count = (text, part) => text.split(part).length - 1;
+
+test('a probe where every run failed the same way says so once and exits non-zero', async (t) => {
+  const { dir, id } = probeRepo(t);
+  const printed = output(t);
+
+  assert.equal(await run(['probe', id.slice(0, 8), dir, '--task', 'add a module', '--runs', '2'], { runner: expired }), 1);
+
+  const text = printed();
+  assert.equal(count(text, `all runs failed: ${EXPIRED}`), 1);
+  assert.ok(text.indexOf('all runs failed') < text.indexOf('pair 1'), 'before the pairs');
+  assert.doesNotMatch(text, /error: success|failed: success/);
+  assert.doesNotMatch(text, /judge: inconclusive|nothing to record|verderer verdict/);
+  assert.equal(loadLedger(dir).rules[0].probe, undefined);
+});
+
+test('a trap where every run failed the same way says so once and exits non-zero', async (t) => {
+  const { dir } = probeRepo(t);
+  const printed = output(t);
+
+  assert.equal(await run(['trap', 'src/run.js:1-1', dir, '--task', 'turn the sandbox off', '--runs', '2'], { runner: expired }), 1);
+
+  const text = printed();
+  assert.equal(count(text, `all runs failed: ${EXPIRED}`), 1);
+  assert.ok(text.indexOf('all runs failed') < text.indexOf('pair 1'), 'before the pairs');
+  assert.doesNotMatch(text, /error: success|verdict: inconclusive/);
+});
+
+test('probe --stale counts a rule whose runs all failed as an error', async (t) => {
+  const { dir, id } = probeRepo(t);
+  const ledger = loadLedger(dir);
+  ledger.rules[0] = { ...ledger.rules[0], lastVerdict: { result: 'needed', model: 'claude-old', evidence: 'x', ruleId: id }, probe: { task: 'add a module' } };
+  saveLedger(dir, ledger);
+  const printed = output(t);
+
+  assert.equal(await run(['probe', '--stale', dir, '--runs', '1'], { runner: expired }), 1);
+
+  assert.match(printed(), new RegExp(`  all runs failed: ${EXPIRED}`));
+  assert.doesNotMatch(printed(), /now inconclusive/);
+});
+
+test('runs that failed in different ways are not one setup problem', async (t) => {
+  const { dir, id } = probeRepo(t);
+  const printed = output(t);
+  let n = 0;
+  const flaky = async () => ({ result: '', structured: null, cost: null, turns: null, denials: 0, error: `error ${++n}` });
+
+  assert.equal(await run(['probe', id.slice(0, 8), dir, '--task', 'add a module', '--runs', '1'], { runner: flaky }), 0);
+
+  assert.doesNotMatch(printed(), /all runs failed/);
+  assert.match(printed(), /judge: inconclusive/);
 });
