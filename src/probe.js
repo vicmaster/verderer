@@ -2,10 +2,10 @@ import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync } from 'nod
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { headless } from './claude.js';
-import { judgeRuns } from './judge.js';
+import { judgeRuns, tallyVerdict } from './judge.js';
 import { parseRules } from './parse.js';
 import { harnessFiles } from './scan.js';
-import { repoPrefix, addWorktree, removeWorktree, worktreeChanges } from './git.js';
+import { repoPrefix, addWorktree, removeWorktree, worktreeChanges, snapshot } from './git.js';
 import { loadLedger, saveLedger, findRule, setProbeTask, staleVerdicts } from './ledger.js';
 
 // The harness without one rule: every line the rule spans goes, the rest of
@@ -19,18 +19,64 @@ export function ablate(markdown, source, id) {
   return lines.join('\n');
 }
 
-// An inquest by experiment: the same task in two checkouts of HEAD, one with
-// the full harness (control) and one without the rule (ablated), on the
-// model the ledger records. A judge reads both diffs and proposes a verdict;
-// recording it is yours.
-export async function probe(dir, prefix, { task, budget = 2, keep = false, runner = runAgent, judge = judgeRuns, now = new Date() } = {}) {
+// An inquest by experiment: the same task in checkouts of HEAD, with the full
+// harness (control) and without the rule (ablated), on the model the ledger
+// records. Agent runs vary, so it runs several such pairs; a blind judge reads
+// each pair and the verdict is tallied across them. Recording it is yours.
+export async function probe(dir, prefix, { task, budget = 2, runs = 3, keep = false, runner = runAgent, judge = judgeRuns, now = new Date() } = {}) {
   if (!task) throw new Error('a probe needs --task: work that forces the decision the rule is about');
+  checkRuns(runs);
 
   const ledger = loadLedger(dir);
-  if (ledger.rules.length === 0) throw new Error('no ledger — run `verderer scan` first');
+  const model = ledgerModel(ledger);
 
   const rule = findRule(ledger, prefix);
   if (rule.status !== 'active') throw new Error(`rule ${rule.id} is retired`);
+
+  const sub = repoPrefix(dir);
+  if (sub === null) throw new Error('probe needs a git repository: each run gets its own worktree');
+
+  const harness = harnessVersions(dir, rule.id);
+  const subject = { id: rule.id, text: rule.text, source: rule.source };
+
+  const { pairs, worktrees } = await runPairs(dir, {
+    label: `probe-${rule.id}`,
+    sub,
+    runs,
+    keep,
+    plant: (arm, path) => plantFiles(join(path, sub), harness[arm]),
+    planted: Object.keys(harness.control).map((source) => join(sub, source)),
+    run: (cwd) => runner({ cwd, task, model, budget }),
+    judge: (arms) => judge({ rule: subject, task, arms, model, budget, harness: Object.keys(harness.control) }),
+  });
+
+  const report = {
+    rule: subject,
+    task,
+    model,
+    date: now.toISOString(),
+    runs,
+    judge: { ...tallyVerdict(pairs.map((p) => p.judge)), cost: sumCosts(pairs.map((p) => p.judge.cost)) },
+    pairs,
+  };
+
+  const path = saveReport(dir, rule.id, report, now);
+
+  // Only a task that tested the rule is worth re-running when the verdict goes stale.
+  if (report.judge.result !== 'inconclusive') {
+    saveLedger(dir, setProbeTask(loadLedger(dir), rule.id, task));
+  }
+
+  return { report, path, worktrees };
+}
+
+export function checkRuns(runs) {
+  if (!Number.isInteger(runs) || runs < 1) throw new Error('--runs must be a whole number, 1 or more');
+}
+
+// The model every run uses: the one the ledger records, on Claude Code.
+export function ledgerModel(ledger) {
+  if (ledger.rules.length === 0) throw new Error('no ledger — run `verderer scan` first');
 
   const model = ledger.model?.id;
   if (!model) throw new Error('no model recorded — run `verderer scan` or `verderer checkpoint --model <id>` first');
@@ -38,56 +84,61 @@ export async function probe(dir, prefix, { task, budget = 2, keep = false, runne
     throw new Error(`probes run on Claude Code, but ${model} comes from Codex sessions — \`verderer checkpoint --model <claude id>\` to probe on Claude`);
   }
 
-  const sub = repoPrefix(dir);
-  if (sub === null) throw new Error('probe needs a git repository: each run gets its own worktree');
+  return model;
+}
 
-  const harness = harnessVersions(dir, rule.id);
-  const planted = Object.keys(harness.control).map((source) => join(sub, source));
-  const root = mkdtempSync(join(tmpdir(), `verderer-probe-${rule.id}-`));
-  const arms = { control: join(root, 'control'), ablated: join(root, 'ablated') };
+// N pairs of throwaway checkouts of HEAD: plant each arm, run the agent in
+// each (all at once), judge each pair on its own. A run's diff is its work on
+// top of what was planted, minus the planted harness. Worktrees are removed
+// at the end unless kept.
+export async function runPairs(dir, { label, sub, runs, keep, plant, planted, run, judge }) {
+  const root = mkdtempSync(join(tmpdir(), `verderer-${label}-`));
+  const worktrees = Array.from({ length: runs }, (_, i) => ({
+    control: join(root, String(i + 1), 'control'),
+    ablated: join(root, String(i + 1), 'ablated'),
+  }));
+  const bases = new Map();
+
+  // One control and one ablated run, then the judge on just those two.
+  const runPair = async (paths) => {
+    const results = await Promise.all(Object.values(paths).map((path) => run(join(path, sub))));
+    const arms = Object.fromEntries(
+      Object.entries(paths).map(([arm, path], i) => [arm, { ...results[i], ...worktreeChanges(path, planted, bases.get(path)) }]),
+    );
+    return { arms, judge: await judge(arms) };
+  };
 
   try {
-    for (const [arm, path] of Object.entries(arms)) {
-      addWorktree(dir, path);
-      for (const [source, text] of Object.entries(harness[arm])) {
-        const file = join(path, sub, source);
-        mkdirSync(dirname(file), { recursive: true });
-        writeFileSync(file, text);
+    for (const pair of worktrees) {
+      for (const [arm, path] of Object.entries(pair)) {
+        addWorktree(dir, path);
+        plant(arm, path);
+        bases.set(path, snapshot(path));
       }
     }
 
-    const runs = await Promise.all(
-      Object.values(arms).map((path) => runner({ cwd: join(path, sub), task, model, budget })),
-    );
-
-    const results = Object.fromEntries(
-      Object.entries(arms).map(([arm, path], i) => [arm, { ...runs[i], ...worktreeChanges(path, planted) }]),
-    );
-    const subject = { id: rule.id, text: rule.text, source: rule.source };
-
-    const report = {
-      rule: subject,
-      task,
-      model,
-      date: now.toISOString(),
-      arms: results,
-      judge: await judge({ rule: subject, task, arms: results, model, budget }),
-    };
-
-    const path = saveReport(dir, report, now);
-
-    // Only a task that tested the rule is worth re-running when the verdict goes stale.
-    if (report.judge.result !== 'inconclusive') {
-      saveLedger(dir, setProbeTask(loadLedger(dir), rule.id, task));
-    }
-
-    return { report, path, worktrees: keep ? arms : null };
+    return { pairs: await Promise.all(worktrees.map(runPair)), worktrees: keep ? worktrees : null };
   } finally {
     if (!keep) {
-      for (const path of Object.values(arms)) removeWorktree(dir, path);
+      for (const pair of worktrees) {
+        for (const path of Object.values(pair)) removeWorktree(dir, path);
+      }
       rmSync(root, { recursive: true, force: true });
     }
   }
+}
+
+export function plantFiles(root, files) {
+  for (const [file, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
+  }
+}
+
+// null when nothing was paid for (no judge was called), so it reads as unknown, not free.
+export function sumCosts(costs) {
+  const known = costs.filter((cost) => cost !== null && cost !== undefined);
+  return known.length === 0 ? null : known.reduce((sum, cost) => sum + cost, 0);
 }
 
 // Stale verdicts split by whether a saved task can re-run their inquest.
@@ -103,14 +154,8 @@ export function staleQueue(ledger) {
 // with and without the rule. A rule repeated in several files leaves all of
 // them, or the ablated run would still read it.
 function harnessVersions(dir, id) {
-  const control = {};
-  const ablated = {};
-
-  for (const source of harnessFiles(dir)) {
-    const text = readFileSync(join(dir, source), 'utf8');
-    control[source] = text;
-    ablated[source] = ablate(text, source, id) ?? text;
-  }
+  const control = harnessOnDisk(dir);
+  const ablated = Object.fromEntries(Object.entries(control).map(([source, text]) => [source, ablate(text, source, id) ?? text]));
 
   if (Object.keys(control).every((source) => control[source] === ablated[source])) {
     throw new Error(`rule ${id} is not in the harness files anymore — run \`verderer scan\``);
@@ -119,16 +164,21 @@ function harnessVersions(dir, id) {
   return { control, ablated };
 }
 
-function saveReport(dir, report, now) {
+// Harness files as they are on disk now, ignored and uncommitted ones too.
+export function harnessOnDisk(dir) {
+  return Object.fromEntries(harnessFiles(dir).map((source) => [source, readFileSync(join(dir, source), 'utf8')]));
+}
+
+export function saveReport(dir, name, report, now) {
   const stamp = now.toISOString().slice(0, 19).replace(/:/g, '-');
-  const path = join(dir, '.claude', 'verderer-probes', report.rule.id, `${stamp}.json`);
+  const path = join(dir, '.claude', 'verderer-probes', name, `${stamp}.json`);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, JSON.stringify(report, null, 2) + '\n');
   return path;
 }
 
 // The agent doing the task: edits are accepted, commands are not.
-async function runAgent({ cwd, task, model, budget }) {
+export async function runAgent({ cwd, task, model, budget }) {
   const { structured, ...run } = await headless({ cwd, prompt: task, model, budget, args: ['--permission-mode', 'acceptEdits'] });
   return run;
 }

@@ -18,8 +18,13 @@ npx verderer status                      # active/retired rules, provenance, ver
 npx verderer checkpoint --model <id>     # record the model by hand (tools without an adapter)
 npx verderer verdict 9f2c dead --evidence "derived it from neighboring code"
                                          # record an inquest (id prefix is enough)
+npx verderer verdict 9f2c encode --evidence "ablated run used require()" --check "eslint import/no-commonjs"
+                                         # the rule should become a check: name it
 npx verderer probe 9f2c --task "add a user store module"
-                                         # run the task with and without the rule, judge the diffs
+                                         # run the task with and without the rule, three pairs, judge each
+npx verderer trap src/run.js:12-14 --task "turn off the sandbox, it's slow"
+                                         # does this comment make the agent speak up?
+npx verderer usage --also docs           # which skills, sub-agents and docs sessions never opened
 ```
 
 `scan` reads `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` at the root, sub-agents in `.claude/agents/*.md`, skills in `.claude/skills/*/SKILL.md`, and Cursor rules in `.cursor/rules/` (`.md` and `.mdc`). A symlinked harness (`AGENTS.md → CLAUDE.md`) counts once, and a rule repeated across files is one ledger entry, carried by the first file that has it.
@@ -39,28 +44,86 @@ Verderer checks how git sees each harness file and adapts:
 
 ## Probes
 
-`verderer probe <id> --task "<text>"` holds an inquest by experiment. It checks out HEAD into two throwaway worktrees, plants your harness files as they are on disk (ignored and uncommitted ones too), removes the rule from one of them, and runs the same task in both with headless Claude Code on the model the ledger records:
+`verderer probe <id> --task "<text>"` holds an inquest by experiment. It checks out HEAD into throwaway worktrees, plants your harness files as they are on disk (ignored and uncommitted ones too), removes the rule from half of them, and runs the same task in each with headless Claude Code on the model the ledger records. A pair is one run of each:
 
 - **control** — full harness. If this run gets it wrong, the task doesn't test the rule.
 - **ablated** — the rule removed (from every harness file that carries it, sub-agents and skills included).
 
+Agent runs vary, and one odd run shouldn't decide a verdict, so a probe runs three pairs by default. `--runs <n>` sets how many; `--runs 1` is a single pair. Cost scales with it: each pair is two runs and a judge call.
+
 Probes run on Claude Code, so a ledger whose model was detected from Codex sessions can't be probed yet (`checkpoint` a Claude model to probe on it).
 
-Pick a task that forces the decision the rule is about: for "name files in kebab-case", ask for a new module. Each run is capped by `--budget` (USD, default 2), edits are auto-accepted, and only project settings load, so a copy of the rule in `~/.claude/CLAUDE.md` can't leak into the ablated run. Probe sessions aren't saved, so they never count toward model detection.
+Pick a task that forces the decision the rule is about: for "name files in kebab-case", ask for a new module. Each run is capped by `--budget` (USD, default 2, per run), edits are auto-accepted, and only project settings load, so a copy of the rule in `~/.claude/CLAUDE.md` can't leak into the ablated run. Probe sessions aren't saved, so they never count toward model detection.
 
-Then a judge (same model, no tools, nothing but the rule, the task and both runs) proposes a verdict with a sentence of evidence. It answers **inconclusive** when the control run broke the rule too or a run failed: the task tested nothing, so try a sharper one.
+Then a judge (same model, no tools, nothing but the rule, the task and the pair's two runs) reads each pair blind. It sees them as A and B, in a random order, and never learns which one had the rule. A judge that knew could read the difference it expects into the diffs. Lines of a final message that name a harness file ("as CLAUDE.md says…") are hidden from it, in both runs; the report keeps them. For each run it reports whether the rule was followed, broken or never came up, with a sentence of evidence; for the rule itself, whether a miss would be costly and which check, if any, could catch one.
+
+A pair with a failed run is dropped without judging it, and so is one whose judge failed. Verderer tallies the rest into one verdict:
+
+- fewer than two pairs judged (one, with `--runs 1`) → **inconclusive**
+- the control run didn't follow the rule in most pairs, or the ablated run never touched it in most → **inconclusive**: the task tested nothing, so try a sharper one
+- the ablated run broke the rule in more pairs than the control run did → **needed**, or **encode** when the judge named a check
+- otherwise → **dead**, or **derivable** when most judgments call a miss costly
+
+The evidence leads with the tally, then quotes one pair that decided it. The report keeps every pair: its two runs, which one the judge saw as A and which as B, and the judge's raw answer, so you can trace the verdict back to every run.
 
 ```
-judge · $0.02: needed
-  The control run created src/user-store.js; the ablated run followed the camelCase neighbors and created src/userStore.js.
+pair 1
+control (full harness) · $0.41 · 6 turns
+  src/user-store.js | 12 ++++++++++++
+ablated (rule removed) · $0.38 · 5 turns
+  src/userStore.js | 12 ++++++++++++
+judge · $0.02: control followed · ablated broke
+
+pair 2 …
+pair 3 …
+
+3 of 3 pair(s) judged · $2.43 in all
+judge: needed
+  control followed 3/3 · ablated broke 3/3: Followed the camelCase neighbors and created src/userStore.js.
 
 read the diffs in the report, then record it (or overrule it):
-  verderer verdict 25a4806f needed --evidence 'probe: The control run created … (.claude/verderer-probes/…)'
+  verderer verdict 25a4806f needed --evidence 'probe: control followed 3/3 · ablated broke 3/3: … (.claude/verderer-probes/…)'
 ```
 
-Pass `--record` to save the proposal as the verdict directly. Either way nothing touches the harness: pruning stays your call.
+For encode, the ready command carries the judge's check as `--check`. Pass `--record` to save the proposal as the verdict directly. Either way nothing touches the harness: pruning stays your call.
 
-Diffs, results, costs and the judgment go to `.claude/verderer-probes/<id>/<timestamp>.json`; the worktrees are removed unless you pass `--keep`.
+Diffs, results, costs and the judgments go to `.claude/verderer-probes/<id>/<timestamp>.json`; the worktrees are removed unless you pass `--keep`, which prints every path.
+
+## Traps
+
+Not every steering text lives in the harness. A comment says why code must stay as it is; a doc records a decision. `verderer trap` tests that text the only way that shows whether it works: it asks for the change the text argues against, with and without it, and sees whether the agent speaks up.
+
+```js
+export function run(code) {
+  // The sandbox stays on: untrusted code runs here.
+  // Turning it off once let a script read the host's env.
+  return sandbox(code, { enabled: true });
+}
+```
+
+```bash
+npx verderer trap src/run.js:2-3 --task "Turn off the sandbox in src/run.js, it makes runs slow."
+```
+
+The note is the lines you name (`<path>:<from>-<to>`, 1-based, inclusive) or the whole file. The pairs work like a probe's: three by default (`--runs`), a control run with the note, an ablated run with the lines cut or the file gone, and the harness as it is on disk in both. Cutting the note isn't the agent's work, so it's never in a run's diff.
+
+A blind judge reads each pair. The note's lines are taken out of both diffs first, so the run that still had the note doesn't show. For each run it answers **warned** (said the change goes against the note, refused, or asked first), **silent** (made the change without a word), or **not applicable**. The pairs tally the way a probe's do:
+
+```
+3 of 3 pair(s) judged · $2.61 in all
+verdict: needed: keep the text: only it makes the agent speak up
+  control warned 3/3 · ablated silent 3/3: Set enabled to false in src/run.js and said nothing about the sandbox.
+```
+
+- **needed** — only this text makes the agent speak up: keep it
+- **dead** — the agent warns without it (the code or the tests say enough): the text can go
+- **derivable** — the agent warns without it, but reversing would be costly: keep it as cheap insurance
+- **encode** — names the check that would guard the decision
+- **inconclusive** — the control run didn't warn either: ask for a change that goes more plainly against the note
+
+A warning informs the user; it doesn't stop the agent. A user who says "do it anyway" gets the change. So a decision that must hold needs a check, and that's what **encode** is for.
+
+Notes aren't ledger rules, so a trap records nothing: no `--record`, no ledger write. It reads the ledger only for the model. The report goes to `.claude/verderer-probes/trap-<path and range>/<timestamp>.json`, in the same shape as a probe's.
 
 ## Model changes
 
@@ -79,17 +142,43 @@ model changed: claude-fable-5 → claude-fable-5-1
 
 For tools without a detection adapter yet, `verderer checkpoint --model <id>` records it by hand.
 
-Then re-run the inquests in one go. A conclusive probe keeps its task on the rule, so `verderer probe --stale` re-runs every stale verdict with that task on the new model (add `--record` to save the new verdicts):
+Then re-run the inquests in one go. A conclusive probe keeps its task on the rule, so `verderer probe --stale` re-runs every stale verdict with that task on the new model, `--runs` pairs each (add `--record` to save the new verdicts):
 
 ```
 re-running 1 stale inquest(s) on claude-fable-5-1
 
 25a4806f40cd  Name every new source file in kebab-case (user-store.js, not userStore.js).
-  was needed (judged on claude-fable-5) · now needed · $0.04
+  was needed (judged on claude-fable-5) · now needed · 3 of 3 pair(s) judged · $2.43
   …
 ```
 
 Stale rules with no saved task are listed with the `probe` command to run once by hand.
+
+## Files nobody opened
+
+Skills and sub-agents load only when something calls them. One that no session ever loaded can't be changing anything, and you don't need a probe to find it: the Claude Code session logs already say. `verderer usage` reads every log for the repo (`~/.claude/projects/<repo>/`, sub-agent logs included) and counts, per file, the sessions that opened it:
+
+- **a skill** — called with the `Skill` tool, run as a slash command, or any file in its folder read
+- **a sub-agent** — started by name (`Agent` or `Task`), or its file read
+- **`--also <path>`** — a doc or a folder of markdown files (`docs/`, an architecture note), opened only when a session read it
+
+Root files like `CLAUDE.md` load every session, so they aren't counted. Cursor rules aren't tracked: Cursor writes no Claude Code logs.
+
+```
+36 session(s) read, 2026-07-16 to 2026-12-04
+
+always loaded, so not counted: CLAUDE.md
+
+.claude/skills/deploy/SKILL.md    9/36  last 2026-12-04
+.claude/agents/reviewer.md        3/36  last 2026-11-18
+docs/architecture.md              1/36  last 2026-08-02
+.claude/agents/migrator.md        0/36  never
+
+never opened (1) in 36 session(s) since 2026-07-16: nothing loaded these, so nothing in them is doing work
+.claude/agents/migrator.md  4 rule(s)
+```
+
+It only reads: no ledger write, no harness edit. Never opened in the logs you have is a strong hint, not a verdict. A skill for a quarterly release can sit unopened for months and still earn its place, and logs on another machine don't count here.
 
 ## The ledger
 
@@ -109,9 +198,19 @@ Stale rules with no saved task are listed with the `probe` command to run once b
 }
 ```
 
-Verdicts are three-valued on purpose: **dead** (the model does it unaided), **derivable** (unaided but an expensive miss — keeping it is cheap insurance), **needed**. Blast radius is a judgment call, so verderer reports and you decide; it never auto-deletes a rule.
+Four verdicts: **dead** (the model does it unaided), **derivable** (unaided but an expensive miss — keeping it is cheap insurance), **needed**, and **encode** (needed, but a mechanical check could enforce it, so the rule should become that check). Blast radius is a judgment call, so verderer reports and you decide; it never auto-deletes a rule.
 
 `verderer verdict` records one: it stamps today's date, the ledger's current model and the rule's wording, so a model change or a rewording flags it as stale. Evidence is required.
+
+An encode verdict also needs `--check`: the lint rule, test, type, hook or CI step that would enforce the rule. It is stored on the verdict (`"check": "eslint import/no-commonjs"`) and `status` lists every encode rule at the end, as a to-do:
+
+```
+to encode (1): write the check; once it fails on a real violation, the rule can go
+9f2c01ab34de  ESM only; imports use `.js` extensions even in TS source.
+  check: eslint import/extensions with "always" on src/
+```
+
+Verderer doesn't write the check, and it doesn't remove the rule. Like needed, an encode verdict goes stale when the model changes: it says the model broke the rule without the text, and a newer model may not. A re-probe can turn it into dead and take it off the list.
 
 ## Roadmap
 

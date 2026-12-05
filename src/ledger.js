@@ -101,28 +101,41 @@ export function staleVerdicts(ledger) {
   return ledger.rules.filter((r) => staleReason(r, ledger.model?.id));
 }
 
-export const VERDICTS = ['dead', 'derivable', 'needed'];
+// encode: a mechanical check (lint, test, type, hook, CI step) could enforce
+// the rule, so the rule should become that check.
+export const VERDICTS = ['dead', 'derivable', 'needed', 'encode'];
 
 // Stamp a verdict on one rule, found by id prefix (like a git sha).
 // The verdict records the ledger's current model so a later model change
 // can flag it as stale; without a model there is nothing to judge against.
-export function recordVerdict(ledger, prefix, result, { evidence, today = isoToday() } = {}) {
+export function recordVerdict(ledger, prefix, result, { evidence, check, today = isoToday() } = {}) {
   if (!VERDICTS.includes(result)) {
     throw new Error(`verdict must be one of: ${VERDICTS.join(', ')}`);
   }
 
   if (!evidence) throw new Error('a verdict needs --evidence');
 
+  // An encode verdict is a to-do; without a concrete check there is nothing to do.
+  if (result === 'encode' && !check?.trim()) {
+    throw new Error('an encode verdict needs --check: the lint rule, test, type or hook that would enforce the rule');
+  }
+  if (result !== 'encode' && check) throw new Error('--check goes only with an encode verdict');
+
   const model = ledger.model?.id;
   if (!model) throw new Error('no model recorded — run `verderer scan` or `verderer checkpoint --model <id>` first');
 
   const rule = findRule(ledger, prefix);
-  const verdict = { date: today, result, model, evidence, ruleId: rule.id };
+  const verdict = { date: today, result, model, evidence, ...(check && { check: check.trim() }), ruleId: rule.id };
 
   return {
     ledger: { ...ledger, rules: ledger.rules.map((r) => (r === rule ? { ...r, lastVerdict: verdict } : r)) },
     rule: { ...rule, lastVerdict: verdict },
   };
+}
+
+// Active rules judged encode: the checks still to write.
+export function encodeQueue(ledger) {
+  return ledger.rules.filter((r) => r.status === 'active' && r.lastVerdict?.result === 'encode');
 }
 
 // blame and end describe the file as scanned, not the rule: they stay out of the ledger.
