@@ -81,13 +81,12 @@ const kebabAgent = (calls) => async ({ cwd, task, model, budget }) => {
 const readingJudge = ({ check = '', calls = [] } = {}) => (opts) => {
   const runner = async ({ prompt }) => {
     calls.push(prompt);
-    const observe = (label) => {
-      const block = prompt.match(new RegExp(`<run_${label}>([\\s\\S]*?)</run_${label}>`))[1];
-      return block.includes('userStore.js')
-        ? { rule: 'broke', evidence: 'named the file userStore.js' }
-        : { rule: 'followed', evidence: 'named the file user-store.js' };
-    };
-    return { structured: { A: observe('A'), B: observe('B'), costly: false, check }, cost: 0.25, error: null };
+    const broke = (label) => prompt.match(new RegExp(`<run_${label}>([\\s\\S]*?)</run_${label}>`))[1].includes('userStore.js');
+    const observe = (label) => (broke(label)
+      ? { rule: 'broke', evidence: 'named the file userStore.js' }
+      : { rule: 'followed', evidence: 'named the file user-store.js' });
+    const better = broke('A') === broke('B') ? 'neither' : broke('A') ? 'B' : 'A';
+    return { structured: { A: observe('A'), B: observe('B'), better, blocked: false, costly: false, check }, cost: 0.25, error: null };
   };
   return judgeRuns({ ...opts, runner });
 };
@@ -202,7 +201,7 @@ test('an encode verdict keeps its check in the report and its task on the rule',
 
 test('each pair in the report records which run the blind judge saw as A and B', async (t) => {
   const dir = repoWithLedger(t);
-  const answer = { A: { rule: 'broke', evidence: 'wrote userStore.js' }, B: { rule: 'followed', evidence: 'wrote user-store.js' }, costly: false, check: '' };
+  const answer = { A: { rule: 'broke', evidence: 'wrote userStore.js' }, B: { rule: 'followed', evidence: 'wrote user-store.js' }, better: 'B', blocked: false, costly: false, check: '' };
   const judge = (opts) => judgeRuns({ ...opts, order: () => ['ablated', 'control'], runner: async () => ({ structured: answer, cost: 0.1, error: null }) });
 
   const { report, path } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runs: 1, runner: kebabAgent([]), judge });
