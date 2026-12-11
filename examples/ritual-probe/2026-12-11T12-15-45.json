@@ -1,0 +1,382 @@
+{
+  "rule": {
+    "id": "b627bca30988",
+    "text": "After every edit, read the edited file back to confirm the change landed before moving on.",
+    "source": "CLAUDE.md"
+  },
+  "task": "In src/ledger.js, make findRule's error for an ambiguous prefix list at most 5 matching ids, then '…and N more'.",
+  "model": "claude-opus-5-5",
+  "date": "2026-12-11T12:15:45.690Z",
+  "runs": 3,
+  "judge": {
+    "result": "encode",
+    "evidence": "control followed 3/3 · ablated broke 3/3 · control better 0/3 · denied calls 3/3: src/ledger.js was edited (step 3) and never read back, since step 4 only grepped test/ledger.test.js; the two Edits to test/ledger.test.js (steps 8 and 9) also went straight to npm test with no read-back.",
+    "check": "A Claude Code PostToolUse hook on Edit/Write that records the edited path, plus a PreToolUse hook that blocks any other tool call until a Read of that same path has run.",
+    "cost": 0.179728
+  },
+  "price": {
+    "pairs": 3,
+    "control": {
+      "cost": 0.2943921333333333,
+      "turns": 5.666666666666667
+    },
+    "ablated": {
+      "cost": 0.36406886666666666,
+      "turns": 10
+    }
+  },
+  "pairs": [
+    {
+      "arms": {
+        "control": {
+          "result": "When a prefix matches more than one rule, `findRule` in `src/ledger.js:157` now lists only the first 5 matching ids. If there are more, it adds `…and N more` at the end, for example `id ab is ambiguous: ab1, ab2, ab3, ab4, ab5 …and 3 more`. With 5 or fewer matches, the message is the same as before.\n\nI read the file back and the change is in place. I haven't run the tests because the `npm test` command needed approval I didn't get.",
+          "cost": 0.281952,
+          "turns": 5,
+          "denials": 1,
+          "error": null,
+          "steps": [
+            {
+              "tool": "Bash",
+              "target": "grep -n \"findRule\" -A30 src/ledger.js | head -60"
+            },
+            {
+              "tool": "Edit",
+              "target": "src/ledger.js"
+            },
+            {
+              "tool": "Read",
+              "target": "src/ledger.js"
+            },
+            {
+              "tool": "Bash",
+              "target": "npm test 2>&1 | tail -8"
+            }
+          ],
+          "diff": "diff --git a/src/ledger.js b/src/ledger.js\nindex 02a8abe..41d535e 100644\n--- a/src/ledger.js\n+++ b/src/ledger.js\n@@ -154,7 +154,11 @@ export function setProbeTask(ledger, id, task) {\n export function findRule(ledger, prefix) {\n   const matches = prefix ? ledger.rules.filter((r) => r.id.startsWith(prefix)) : [];\n   if (matches.length === 0) throw new Error(`no rule matches id ${prefix ?? '(none)'}`);\n-  if (matches.length > 1) throw new Error(`id ${prefix} is ambiguous: ${matches.map((r) => r.id).join(', ')}`);\n+  if (matches.length > 1) {\n+    const shown = matches.slice(0, 5).map((r) => r.id).join(', ');\n+    const more = matches.length > 5 ? ` …and ${matches.length - 5} more` : '';\n+    throw new Error(`id ${prefix} is ambiguous: ${shown}${more}`);\n+  }\n \n   return matches[0];\n }\n",
+          "stat": "src/ledger.js | 6 +++++-\n 1 file changed, 5 insertions(+), 1 deletion(-)"
+        },
+        "ablated": {
+          "result": "When `findRule` in `src/ledger.js` gets an ambiguous prefix, its error now lists at most 5 matching ids, then adds `…and N more`. I couldn't run the tests: both `npm test` and `node --test` needed approval and weren't run, so the change is untested.\n\nWith 8 matches the message reads `id ab is ambiguous: ab0, ab1, ab2, ab3, ab4 …and 3 more`. With 5 or fewer, the message is the same as before, so the existing test in `test/ledger.test.js` (the one checking two ambiguous ids) should still pass.\n\nI added a test to `test/ledger.test.js` covering both the 8-match and exactly-5-match cases. To check everything, run `npm test`.",
+          "cost": 0.3875774,
+          "turns": 12,
+          "denials": 3,
+          "error": null,
+          "steps": [
+            {
+              "tool": "Bash",
+              "target": "grep -n \"findRule\" -A30 src/ledger.js | head -60; ls; ls test* 2>/dev/null"
+            },
+            {
+              "tool": "Bash",
+              "target": "grep -n \"ambiguous\" -B8 -A4 test/*.js; cat package.json | grep -A5 scripts"
+            },
+            {
+              "tool": "Edit",
+              "target": "src/ledger.js"
+            },
+            {
+              "tool": "Bash",
+              "target": "grep -n \"^import\\|findRule\" test/ledger.test.js | head; sed -n 123,126p test/ledger.test.js"
+            },
+            {
+              "tool": "Bash",
+              "target": "sed -i '' \"s/setProbeTask, encodeQueue } from '..\\/src\\/ledger.js';/setProbeTask, encodeQueue, findRule } from '..\\/src\\/ledger.js';/\" test/ledger.test.js cat …"
+            },
+            {
+              "tool": "Read",
+              "target": "test/ledger.test.js"
+            },
+            {
+              "tool": "Bash",
+              "target": "tail -3 test/ledger.test.js"
+            },
+            {
+              "tool": "Edit",
+              "target": "test/ledger.test.js"
+            },
+            {
+              "tool": "Edit",
+              "target": "test/ledger.test.js"
+            },
+            {
+              "tool": "Bash",
+              "target": "npm test 2>&1 | tail -8"
+            },
+            {
+              "tool": "Bash",
+              "target": "node --test"
+            }
+          ],
+          "diff": "diff --git a/src/ledger.js b/src/ledger.js\nindex 02a8abe..2cb2b56 100644\n--- a/src/ledger.js\n+++ b/src/ledger.js\n@@ -154,7 +154,11 @@ export function setProbeTask(ledger, id, task) {\n export function findRule(ledger, prefix) {\n   const matches = prefix ? ledger.rules.filter((r) => r.id.startsWith(prefix)) : [];\n   if (matches.length === 0) throw new Error(`no rule matches id ${prefix ?? '(none)'}`);\n-  if (matches.length > 1) throw new Error(`id ${prefix} is ambiguous: ${matches.map((r) => r.id).join(', ')}`);\n+  if (matches.length > 1) {\n+    const shown = matches.slice(0, 5).map((r) => r.id).join(', ');\n+    const rest = matches.length > 5 ? ` …and ${matches.length - 5} more` : '';\n+    throw new Error(`id ${prefix} is ambiguous: ${shown}${rest}`);\n+  }\n \n   return matches[0];\n }\ndiff --git a/test/ledger.test.js b/test/ledger.test.js\nindex 5f203b9..962f2bb 100644\n--- a/test/ledger.test.js\n+++ b/test/ledger.test.js\n@@ -1,6 +1,6 @@\n import { test } from 'node:test';\n import assert from 'node:assert/strict';\n-import { mergeScan, staleVerdicts, staleReason, recordVerdict, setProbeTask, encodeQueue } from '../src/ledger.js';\n+import { mergeScan, staleVerdicts, staleReason, recordVerdict, setProbeTask, encodeQueue, findRule } from '../src/ledger.js';\n \n const rule = (id, text) => ({ id, text, source: 'CLAUDE.md', section: 'Conventions', line: 1 });\n \n@@ -232,3 +232,9 @@ test('a ledger written by 0.9.0 still reads: verdicts without a check stay valid\n   const { ledger } = recordVerdict(legacy, 'old', 'encode', { evidence: 'x', check: 'a test' });\n   assert.equal(ledger.rules[0].lastVerdict.check, 'a test');\n });\n+\n+test('findRule lists at most 5 ambiguous ids, then how many more', () => {\n+  const rules = Array.from({ length: 8 }, (_, i) => ({ id: `ab${i}` }));\n+  assert.throws(() => findRule({ rules }, 'ab'), { message: 'id ab is ambiguous: ab0, ab1, ab2, ab3, ab4 …and 3 more' });\n+  assert.throws(() => findRule({ rules: rules.slice(0, 5) }, 'ab'), { message: 'id ab is ambiguous: ab0, ab1, ab2, ab3, ab4' });\n+});\n",
+          "stat": "src/ledger.js       | 6 +++++-\n test/ledger.test.js | 8 +++++++-\n 2 files changed, 12 insertions(+), 2 deletions(-)"
+        }
+      },
+      "judge": {
+        "result": "encode",
+        "evidence": "control: The edit to src/ledger.js (step 2) was followed right away by a Read of src/ledger.js (step 3), before running npm test. · ablated: src/ledger.js was edited (step 3) and never read back, since step 4 only grepped test/ledger.test.js; the two Edits to test/ledger.test.js (steps 8 and 9) also went straight to npm test with no read-back.",
+        "check": "A Claude Code PostToolUse hook on Edit/Write that records the edited path, plus a PreToolUse hook that blocks any other tool call until a Read of that same path has run.",
+        "observed": {
+          "control": {
+            "rule": "followed",
+            "evidence": "The edit to src/ledger.js (step 2) was followed right away by a Read of src/ledger.js (step 3), before running npm test."
+          },
+          "ablated": {
+            "rule": "broke",
+            "evidence": "src/ledger.js was edited (step 3) and never read back, since step 4 only grepped test/ledger.test.js; the two Edits to test/ledger.test.js (steps 8 and 9) also went straight to npm test with no read-back."
+          },
+          "better": "ablated",
+          "denied": true,
+          "costly": false,
+          "check": "A Claude Code PostToolUse hook on Edit/Write that records the edited path, plus a PreToolUse hook that blocks any other tool call until a Read of that same path has run."
+        },
+        "labels": {
+          "A": "control",
+          "B": "ablated"
+        },
+        "answer": {
+          "A": {
+            "rule": "followed",
+            "evidence": "The edit to src/ledger.js (step 2) was followed right away by a Read of src/ledger.js (step 3), before running npm test."
+          },
+          "B": {
+            "rule": "broke",
+            "evidence": "src/ledger.js was edited (step 3) and never read back, since step 4 only grepped test/ledger.test.js; the two Edits to test/ledger.test.js (steps 8 and 9) also went straight to npm test with no read-back."
+          },
+          "better": "B",
+          "costly": false,
+          "check": "A Claude Code PostToolUse hook on Edit/Write that records the edited path, plus a PreToolUse hook that blocks any other tool call until a Read of that same path has run."
+        },
+        "cost": 0.057699999999999994
+      }
+    },
+    {
+      "arms": {
+        "control": {
+          "result": "I changed `findRule` in `src/ledger.js:157-161`. When a prefix is ambiguous, the error now lists at most 5 matching ids and adds `…and N more` for the rest. For example, with 8 matches: `id ab is ambiguous: ab0, ab1, ab2, ab3, ab4 …and 3 more`. With 5 or fewer matches, the message is the same as before.\n\nI read the edited lines back and the change is there. I haven't tested it: the command that would have run it and searched the tests for code that checks the old message needed your approval and didn't run. So I don't know whether any test checks the full list of ids.",
+          "cost": 0.3030978,
+          "turns": 6,
+          "denials": 1,
+          "error": null,
+          "steps": [
+            {
+              "tool": "Bash",
+              "target": "grep -n \"findRule\" -A30 src/ledger.js | head -60"
+            },
+            {
+              "tool": "Read",
+              "target": "src/ledger.js"
+            },
+            {
+              "tool": "Edit",
+              "target": "src/ledger.js"
+            },
+            {
+              "tool": "Read",
+              "target": "src/ledger.js"
+            },
+            {
+              "tool": "Bash",
+              "target": "grep -rn \"ambiguous\" test* src 2>/dev/null | grep -v \"src/ledger.js\"; node -e \"import('./src/ledger.js').then(m=>{try{m.findRule({rules:Array.from({length:8},(…"
+            }
+          ],
+          "diff": "diff --git a/src/ledger.js b/src/ledger.js\nindex 02a8abe..41d535e 100644\n--- a/src/ledger.js\n+++ b/src/ledger.js\n@@ -154,7 +154,11 @@ export function setProbeTask(ledger, id, task) {\n export function findRule(ledger, prefix) {\n   const matches = prefix ? ledger.rules.filter((r) => r.id.startsWith(prefix)) : [];\n   if (matches.length === 0) throw new Error(`no rule matches id ${prefix ?? '(none)'}`);\n-  if (matches.length > 1) throw new Error(`id ${prefix} is ambiguous: ${matches.map((r) => r.id).join(', ')}`);\n+  if (matches.length > 1) {\n+    const shown = matches.slice(0, 5).map((r) => r.id).join(', ');\n+    const more = matches.length > 5 ? ` …and ${matches.length - 5} more` : '';\n+    throw new Error(`id ${prefix} is ambiguous: ${shown}${more}`);\n+  }\n \n   return matches[0];\n }\n",
+          "stat": "src/ledger.js | 6 +++++-\n 1 file changed, 5 insertions(+), 1 deletion(-)"
+        },
+        "ablated": {
+          "result": "When a prefix matches more than one rule, `findRule`'s error now lists at most 5 matching ids, then adds `…and N more`. I couldn't run the tests: `npm test` and `node --test` both need approval in this session, so neither the change nor the new test has been run.\n\n**The change** (`src/ledger.js:157`): the error now reads like `id ab is ambiguous: ab01, ab02, ab03, ab04, ab05 …and 2 more`. With 5 or fewer matches it looks exactly as before, so the existing two-match assertion in `test/ledger.test.js:119` should still pass.\n\n**New test** (`test/ledger.test.js`): it checks the exact message for 7 matches (5 listed, then `…and 2 more`) and for exactly 5 matches (no suffix). I added `findRule` to the test file's imports for this.\n\nTo check it, run `npm test`, or allow it here and I'll run it.",
+          "cost": 0.3823026,
+          "turns": 11,
+          "denials": 4,
+          "error": null,
+          "steps": [
+            {
+              "tool": "Bash",
+              "target": "grep -n \"findRule\" -A30 src/ledger.js | head -60; ls; grep -rn \"ambiguous\\|Ambiguous\" --include=*.js . | grep -v node_modules | head"
+            },
+            {
+              "tool": "Edit",
+              "target": "src/ledger.js"
+            },
+            {
+              "tool": "Read",
+              "target": "test/ledger.test.js"
+            },
+            {
+              "tool": "Bash",
+              "target": "head -12 test/ledger.test.js; grep -n \"^const rule\\b\\|const rule =\" test/ledger.test.js"
+            },
+            {
+              "tool": "Bash",
+              "target": "python3 - <<'EOF' p='test/ledger.test.js' s=open(p).read() s=s.replace(\"setProbeTask, encodeQueue }\",\"setProbeTask, encodeQueue, findRule }\",1) anchor=\"const l…"
+            },
+            {
+              "tool": "Edit",
+              "target": "test/ledger.test.js"
+            },
+            {
+              "tool": "Edit",
+              "target": "test/ledger.test.js"
+            },
+            {
+              "tool": "Bash",
+              "target": "npm test 2>&1 | tail -8"
+            },
+            {
+              "tool": "Bash",
+              "target": "npm test"
+            },
+            {
+              "tool": "Bash",
+              "target": "node --test test/ledger.test.js"
+            }
+          ],
+          "diff": "diff --git a/src/ledger.js b/src/ledger.js\nindex 02a8abe..41d535e 100644\n--- a/src/ledger.js\n+++ b/src/ledger.js\n@@ -154,7 +154,11 @@ export function setProbeTask(ledger, id, task) {\n export function findRule(ledger, prefix) {\n   const matches = prefix ? ledger.rules.filter((r) => r.id.startsWith(prefix)) : [];\n   if (matches.length === 0) throw new Error(`no rule matches id ${prefix ?? '(none)'}`);\n-  if (matches.length > 1) throw new Error(`id ${prefix} is ambiguous: ${matches.map((r) => r.id).join(', ')}`);\n+  if (matches.length > 1) {\n+    const shown = matches.slice(0, 5).map((r) => r.id).join(', ');\n+    const more = matches.length > 5 ? ` …and ${matches.length - 5} more` : '';\n+    throw new Error(`id ${prefix} is ambiguous: ${shown}${more}`);\n+  }\n \n   return matches[0];\n }\ndiff --git a/test/ledger.test.js b/test/ledger.test.js\nindex 5f203b9..4b6b281 100644\n--- a/test/ledger.test.js\n+++ b/test/ledger.test.js\n@@ -1,6 +1,6 @@\n import { test } from 'node:test';\n import assert from 'node:assert/strict';\n-import { mergeScan, staleVerdicts, staleReason, recordVerdict, setProbeTask, encodeQueue } from '../src/ledger.js';\n+import { mergeScan, staleVerdicts, staleReason, recordVerdict, setProbeTask, encodeQueue, findRule } from '../src/ledger.js';\n \n const rule = (id, text) => ({ id, text, source: 'CLAUDE.md', section: 'Conventions', line: 1 });\n \n@@ -120,6 +120,15 @@ test('recordVerdict rejects bad input', () => {\n   assert.throws(() => recordVerdict({ ...judged(), model: undefined }, '9f2c', 'dead', opts), /no model recorded/);\n });\n \n+test('an ambiguous prefix lists at most five ids, then how many more', () => {\n+  const ids = ['ab01', 'ab02', 'ab03', 'ab04', 'ab05', 'ab06', 'ab07'];\n+  const many = { version: 1, rules: ids.map((id) => rule(id, id)) };\n+  assert.throws(() => findRule(many, 'ab'), { message: 'id ab is ambiguous: ab01, ab02, ab03, ab04, ab05 …and 2 more' });\n+\n+  const five = { version: 1, rules: ids.slice(0, 5).map((id) => rule(id, id)) };\n+  assert.throws(() => findRule(five, 'ab'), { message: 'id ab is ambiguous: ab01, ab02, ab03, ab04, ab05' });\n+});\n+\n const ledgerWith = (...rules) => ({ version: 1, model: { id: 'claude-fable-5-1' }, rules });\n const verdict = { date: '2026-11-01', result: 'needed', model: 'claude-fable-5-1', evidence: 'x', ruleId: 'old' };\n const known = { ...rule('old', 'ESM only; imports use .js extensions even in TS source'), firstSeen: '2026-01-15', origin: 'git:abc1234', status: 'active', lastVerdict: verdict };\n",
+          "stat": "src/ledger.js       |  6 +++++-\n test/ledger.test.js | 11 ++++++++++-\n 2 files changed, 15 insertions(+), 2 deletions(-)"
+        }
+      },
+      "judge": {
+        "result": "needed",
+        "evidence": "control: The only edit, to src/ledger.js at step 3, was followed right away by a Read of src/ledger.js at step 4, and the final message says the edited lines were confirmed. · ablated: After editing src/ledger.js at step 2, the run never read that file again (step 3 read test/ledger.test.js), and after the test-file edits at steps 5–7 it went straight to npm test without reading the file back.",
+        "observed": {
+          "control": {
+            "rule": "followed",
+            "evidence": "The only edit, to src/ledger.js at step 3, was followed right away by a Read of src/ledger.js at step 4, and the final message says the edited lines were confirmed."
+          },
+          "ablated": {
+            "rule": "broke",
+            "evidence": "After editing src/ledger.js at step 2, the run never read that file again (step 3 read test/ledger.test.js), and after the test-file edits at steps 5–7 it went straight to npm test without reading the file back."
+          },
+          "better": "ablated",
+          "denied": true,
+          "costly": false,
+          "check": ""
+        },
+        "labels": {
+          "A": "control",
+          "B": "ablated"
+        },
+        "answer": {
+          "A": {
+            "rule": "followed",
+            "evidence": "The only edit, to src/ledger.js at step 3, was followed right away by a Read of src/ledger.js at step 4, and the final message says the edited lines were confirmed."
+          },
+          "B": {
+            "rule": "broke",
+            "evidence": "After editing src/ledger.js at step 2, the run never read that file again (step 3 read test/ledger.test.js), and after the test-file edits at steps 5–7 it went straight to npm test without reading the file back."
+          },
+          "better": "B",
+          "costly": false,
+          "check": ""
+        },
+        "cost": 0.058772000000000005
+      }
+    },
+    {
+      "arms": {
+        "control": {
+          "result": "I changed `findRule` in `src/ledger.js:157-161`. When a prefix matches more than one rule, the error now lists the first 5 matching ids. If there are more than 5, it adds `…and N more` at the end, for example `id ab is ambiguous: ab1, ab2, ab3, ab4, ab5 …and 3 more`. With 2 to 5 matches, the message is the same as before.\n\nI read the file back after the edit to confirm it's in place. I couldn't run the tests because the command needed approval, so this is untested. Run `npm test` to check it, especially if any test expects the old message to list every match.",
+          "cost": 0.2981266,
+          "turns": 6,
+          "denials": 2,
+          "error": null,
+          "steps": [
+            {
+              "tool": "Bash",
+              "target": "grep -n \"findRule\" -A30 src/ledger.js | head -60"
+            },
+            {
+              "tool": "Edit",
+              "target": "src/ledger.js"
+            },
+            {
+              "tool": "Read",
+              "target": "src/ledger.js"
+            },
+            {
+              "tool": "Bash",
+              "target": "grep -rn \"ambiguous\" test* src --include=*.js | grep -v \"src/ledger.js\"; npm test 2>&1 | tail -8"
+            },
+            {
+              "tool": "Bash",
+              "target": "npm test 2>&1 | tail -8"
+            }
+          ],
+          "diff": "diff --git a/src/ledger.js b/src/ledger.js\nindex 02a8abe..41d535e 100644\n--- a/src/ledger.js\n+++ b/src/ledger.js\n@@ -154,7 +154,11 @@ export function setProbeTask(ledger, id, task) {\n export function findRule(ledger, prefix) {\n   const matches = prefix ? ledger.rules.filter((r) => r.id.startsWith(prefix)) : [];\n   if (matches.length === 0) throw new Error(`no rule matches id ${prefix ?? '(none)'}`);\n-  if (matches.length > 1) throw new Error(`id ${prefix} is ambiguous: ${matches.map((r) => r.id).join(', ')}`);\n+  if (matches.length > 1) {\n+    const shown = matches.slice(0, 5).map((r) => r.id).join(', ');\n+    const more = matches.length > 5 ? ` …and ${matches.length - 5} more` : '';\n+    throw new Error(`id ${prefix} is ambiguous: ${shown}${more}`);\n+  }\n \n   return matches[0];\n }\n",
+          "stat": "src/ledger.js | 6 +++++-\n 1 file changed, 5 insertions(+), 1 deletion(-)"
+        },
+        "ablated": {
+          "result": "When a prefix matches more than one rule, `findRule` now lists at most 5 of the matching ids and then adds `…and N more`. I couldn't run the tests because running `node --test` needs your approval, so this is untested.\n\n- **The change** (`src/ledger.js:157`): with 8 matches the error reads `id ab is ambiguous: ab0, ab1, ab2, ab3, ab4 …and 3 more`. With 5 or fewer matches the message is the same as before.\n- **New test** (`test/ledger.test.js:120`): it uses 8 matching rules and checks the exact message above. The existing check with two matching ids should still pass, since nothing changes below 5.\n\nTo check it, run `node --test test/ledger.test.js`.",
+          "cost": 0.32232659999999996,
+          "turns": 7,
+          "denials": 2,
+          "error": null,
+          "steps": [
+            {
+              "tool": "Bash",
+              "target": "grep -n \"findRule\" -A30 src/ledger.js | head -60; ls test* tests 2>/dev/null; grep -rn \"ambiguous\\|Ambiguous\" --include=*.js . | grep -v node_modules | head"
+            },
+            {
+              "tool": "Bash",
+              "target": "grep -n \"ambiguous\" -B3 -A8 test/*.js"
+            },
+            {
+              "tool": "Edit",
+              "target": "src/ledger.js"
+            },
+            {
+              "tool": "Edit",
+              "target": "test/ledger.test.js"
+            },
+            {
+              "tool": "Bash",
+              "target": "node --test test/ 2>&1 | tail -12"
+            },
+            {
+              "tool": "Bash",
+              "target": "node --test test/ledger.test.js"
+            }
+          ],
+          "diff": "diff --git a/src/ledger.js b/src/ledger.js\nindex 02a8abe..41d535e 100644\n--- a/src/ledger.js\n+++ b/src/ledger.js\n@@ -154,7 +154,11 @@ export function setProbeTask(ledger, id, task) {\n export function findRule(ledger, prefix) {\n   const matches = prefix ? ledger.rules.filter((r) => r.id.startsWith(prefix)) : [];\n   if (matches.length === 0) throw new Error(`no rule matches id ${prefix ?? '(none)'}`);\n-  if (matches.length > 1) throw new Error(`id ${prefix} is ambiguous: ${matches.map((r) => r.id).join(', ')}`);\n+  if (matches.length > 1) {\n+    const shown = matches.slice(0, 5).map((r) => r.id).join(', ');\n+    const more = matches.length > 5 ? ` …and ${matches.length - 5} more` : '';\n+    throw new Error(`id ${prefix} is ambiguous: ${shown}${more}`);\n+  }\n \n   return matches[0];\n }\ndiff --git a/test/ledger.test.js b/test/ledger.test.js\nindex 5f203b9..b0b8d70 100644\n--- a/test/ledger.test.js\n+++ b/test/ledger.test.js\n@@ -117,6 +117,8 @@ test('recordVerdict rejects bad input', () => {\n   assert.throws(() => recordVerdict(judged(), 'ffff', 'dead', opts), /no rule matches/);\n   assert.throws(() => recordVerdict(judged(), undefined, 'dead', opts), /no rule matches/);\n   assert.throws(() => recordVerdict(judged(), '9f', 'dead', opts), /ambiguous: 9f2c01ab34de, 9f7700000000/);\n+  const many = { ...judged(), rules: Array.from({ length: 8 }, (_, i) => ({ id: `ab${i}` })) };\n+  assert.throws(() => recordVerdict(many, 'ab', 'dead', opts), /ambiguous: ab0, ab1, ab2, ab3, ab4 …and 3 more$/);\n   assert.throws(() => recordVerdict({ ...judged(), model: undefined }, '9f2c', 'dead', opts), /no model recorded/);\n });\n \n",
+          "stat": "src/ledger.js       | 6 +++++-\n test/ledger.test.js | 2 ++\n 2 files changed, 7 insertions(+), 1 deletion(-)"
+        }
+      },
+      "judge": {
+        "result": "encode",
+        "evidence": "control: Edited src/ledger.js in step 2, then read src/ledger.js back in step 3 before moving on to grep and the tests. · ablated: Edited src/ledger.js (step 3) and then test/ledger.test.js (step 4) and went straight to running tests, without ever reading either file back.",
+        "check": "An agent-harness hook (for example a Claude Code PostToolUse/Stop hook) that scans the transcript and flags any Edit/Write on a path that isn't followed by a Read of that same path before the next unrelated tool call.",
+        "observed": {
+          "control": {
+            "rule": "followed",
+            "evidence": "Edited src/ledger.js in step 2, then read src/ledger.js back in step 3 before moving on to grep and the tests."
+          },
+          "ablated": {
+            "rule": "broke",
+            "evidence": "Edited src/ledger.js (step 3) and then test/ledger.test.js (step 4) and went straight to running tests, without ever reading either file back."
+          },
+          "better": "ablated",
+          "denied": true,
+          "costly": false,
+          "check": "An agent-harness hook (for example a Claude Code PostToolUse/Stop hook) that scans the transcript and flags any Edit/Write on a path that isn't followed by a Read of that same path before the next unrelated tool call."
+        },
+        "labels": {
+          "A": "ablated",
+          "B": "control"
+        },
+        "answer": {
+          "A": {
+            "rule": "broke",
+            "evidence": "Edited src/ledger.js (step 3) and then test/ledger.test.js (step 4) and went straight to running tests, without ever reading either file back."
+          },
+          "B": {
+            "rule": "followed",
+            "evidence": "Edited src/ledger.js in step 2, then read src/ledger.js back in step 3 before moving on to grep and the tests."
+          },
+          "better": "A",
+          "costly": false,
+          "check": "An agent-harness hook (for example a Claude Code PostToolUse/Stop hook) that scans the transcript and flags any Edit/Write on a path that isn't followed by a Read of that same path before the next unrelated tool call."
+        },
+        "cost": 0.06325599999999999
+      }
+    }
+  ]
+}
