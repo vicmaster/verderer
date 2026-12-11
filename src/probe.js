@@ -177,8 +177,9 @@ export function saveReport(dir, name, report, now) {
   return path;
 }
 
-// The agent doing the task: edits are accepted, commands are not.
+// The agent doing the task: edits are accepted, commands are not. Its tool
+// calls are traced, so the judge can see how it worked.
 export async function runAgent({ cwd, task, model, budget }) {
-  const { structured, ...run } = await headless({ cwd, prompt: task, model, budget, args: ['--permission-mode', 'acceptEdits'] });
+  const { structured, ...run } = await headless({ cwd, prompt: task, model, budget, trace: true, args: ['--permission-mode', 'acceptEdits'] });
   return run;
 }
