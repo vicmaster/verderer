@@ -325,7 +325,10 @@ function printKept(worktrees) {
   if (!worktrees) return;
 
   console.log('worktrees kept:');
-  for (const pair of worktrees) console.log(`  ${pair.control}  ${pair.ablated}`);
+  worktrees.forEach((pair, i) => {
+    console.log(`  pair ${i + 1} control  ${pair.control}`);
+    console.log(`  pair ${i + 1} ablated  ${pair.ablated}`);
+  });
 }
 
 // What a trap's verdict asks of the note.

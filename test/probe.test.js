@@ -153,7 +153,10 @@ test('a failed run drops only its pair, without calling the judge for it', async
   const dir = repoWithLedger(t);
   const judged = [];
   const agent = kebabAgent([]);
-  const flaky = async (opts) => (opts.cwd.includes(join('2', 'ablated')) ? { result: '', cost: 2, turns: 9, denials: 0, error: 'error_max_budget_usd' } : agent(opts));
+  // Runs start in pair order, control first; the second ablated run fails.
+  let ablatedRuns = 0;
+  const isAblated = (cwd) => !readFileSync(join(cwd, 'CLAUDE.md'), 'utf8').includes('kebab-case');
+  const flaky = async (opts) => (isAblated(opts.cwd) && ++ablatedRuns === 2 ? { result: '', cost: 2, turns: 9, denials: 0, error: 'error_max_budget_usd' } : agent(opts));
 
   const { report } = await probe(dir, KEBAB_RULE, { task: 'x', runner: flaky, judge: readingJudge({ calls: judged }) });
 
@@ -328,6 +331,23 @@ test('probe removes the rule from a sub-agent file too', async (t) => {
     const planted = (arm) => readFileSync(join(worktrees[0][arm], '.claude', 'agents', 'builder.md'), 'utf8');
     assert.equal(planted('control'), agent);
     assert.equal(planted('ablated'), '---\nname: builder\n---\n- Keep functions short.\n');
+  } finally {
+    worktrees.flatMap(Object.values).forEach((p) => execSync(`git worktree remove --force ${p}`, { cwd: dir }));
+  }
+});
+
+test('no worktree path tells the judge which arm it is reading', async (t) => {
+  const dir = repoWithLedger(t);
+  const prompts = [];
+  const agent = kebabAgent([]);
+  const telling = async (opts) => ({ ...(await agent(opts)), result: `Added the store in ${opts.cwd}.` });
+
+  const { report, worktrees } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runs: 2, keep: true, runner: telling, judge: readingJudge({ calls: prompts }) });
+
+  try {
+    assert.match(report.pairs[0].arms.control.result, /Added the store in \//);
+    for (const prompt of prompts) assert.doesNotMatch(prompt, /control|ablat/i);
+    for (const path of worktrees.flatMap(Object.values)) assert.match(path, /[\/\\][0-9a-f]{12}$/);
   } finally {
     worktrees.flatMap(Object.values).forEach((p) => execSync(`git worktree remove --force ${p}`, { cwd: dir }));
   }

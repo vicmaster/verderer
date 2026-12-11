@@ -87,7 +87,7 @@ read the diffs in the report, then record it (or overrule it):
 
 For encode, the ready command carries the judge's check as `--check`. Pass `--record` to save the proposal as the verdict directly. Either way nothing touches the harness: pruning stays your call.
 
-Diffs, results, costs and the judgments go to `.claude/verderer-probes/<id>/<timestamp>.json`; the worktrees are removed unless you pass `--keep`, which prints every path.
+Diffs, results, costs and the judgments go to `.claude/verderer-probes/<id>/<timestamp>.json`; the worktrees are removed unless you pass `--keep`, which prints every path, labeled control or ablated. The directories themselves have random names, so a path the agent prints can't tell the judge which run it is reading.
 
 ## Traps
 

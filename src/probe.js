@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { headless } from './claude.js';
@@ -90,13 +91,12 @@ export function ledgerModel(ledger) {
 // N pairs of throwaway checkouts of HEAD: plant each arm, run the agent in
 // each (all at once), judge each pair on its own. A run's diff is its work on
 // top of what was planted, minus the planted harness. Worktrees are removed
-// at the end unless kept.
+// at the end unless kept. Each has a random name: a path the agent prints
+// must not tell the judge which arm it ran in.
 export async function runPairs(dir, { label, sub, runs, keep, plant, planted, run, judge }) {
   const root = mkdtempSync(join(tmpdir(), `verderer-${label}-`));
-  const worktrees = Array.from({ length: runs }, (_, i) => ({
-    control: join(root, String(i + 1), 'control'),
-    ablated: join(root, String(i + 1), 'ablated'),
-  }));
+  const neutral = () => join(root, randomBytes(6).toString('hex'));
+  const worktrees = Array.from({ length: runs }, () => ({ control: neutral(), ablated: neutral() }));
   const bases = new Map();
 
   // One control and one ablated run, then the judge on just those two.
