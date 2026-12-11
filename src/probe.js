@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { headless } from './claude.js';
@@ -57,6 +58,7 @@ export async function probe(dir, prefix, { task, budget = 2, runs = 3, keep = fa
     date: now.toISOString(),
     runs,
     judge: { ...tallyVerdict(pairs.map((p) => p.judge)), cost: sumCosts(pairs.map((p) => p.judge.cost)) },
+    price: rulePrice(pairs),
     pairs,
   };
 
@@ -90,13 +92,12 @@ export function ledgerModel(ledger) {
 // N pairs of throwaway checkouts of HEAD: plant each arm, run the agent in
 // each (all at once), judge each pair on its own. A run's diff is its work on
 // top of what was planted, minus the planted harness. Worktrees are removed
-// at the end unless kept.
+// at the end unless kept. Each has a random name: a path the agent prints
+// must not tell the judge which arm it ran in.
 export async function runPairs(dir, { label, sub, runs, keep, plant, planted, run, judge }) {
   const root = mkdtempSync(join(tmpdir(), `verderer-${label}-`));
-  const worktrees = Array.from({ length: runs }, (_, i) => ({
-    control: join(root, String(i + 1), 'control'),
-    ablated: join(root, String(i + 1), 'ablated'),
-  }));
+  const neutral = () => join(root, randomBytes(6).toString('hex'));
+  const worktrees = Array.from({ length: runs }, () => ({ control: neutral(), ablated: neutral() }));
   const bases = new Map();
 
   // One control and one ablated run, then the judge on just those two.
@@ -141,6 +142,24 @@ export function sumCosts(costs) {
   return known.length === 0 ? null : known.reduce((sum, cost) => sum + cost, 0);
 }
 
+// What a run costs with the rule (control) and without it (ablated): the
+// mean cost and turns of each arm, over the pairs where both runs finished
+// with a known cost. null when no pair did. The difference is the rule's
+// price only when both runs delivered the same thing: sameResult, when the
+// judge found neither better in every one of those pairs it judged.
+export function rulePrice(pairs) {
+  const known = (arm) => !arm.error && Number.isFinite(arm.cost) && Number.isFinite(arm.turns);
+  const priced = pairs.filter(({ arms }) => known(arms.control) && known(arms.ablated));
+  if (priced.length === 0) return null;
+
+  const mean = (arm, field) => priced.reduce((sum, { arms }) => sum + arms[arm][field], 0) / priced.length;
+  const arm = (name) => ({ cost: mean(name, 'cost'), turns: mean(name, 'turns') });
+  const verdicts = priced.map((p) => p.judge?.observed?.better).filter(Boolean);
+  const sameResult = verdicts.length > 0 && verdicts.every((better) => better === 'neither');
+
+  return { pairs: priced.length, control: arm('control'), ablated: arm('ablated'), sameResult };
+}
+
 // Stale verdicts split by whether a saved task can re-run their inquest.
 export function staleQueue(ledger) {
   const stale = staleVerdicts(ledger);
@@ -177,8 +196,9 @@ export function saveReport(dir, name, report, now) {
   return path;
 }
 
-// The agent doing the task: edits are accepted, commands are not.
+// The agent doing the task: edits are accepted, commands are not. Its tool
+// calls are traced, so the judge can see how it worked.
 export async function runAgent({ cwd, task, model, budget }) {
-  const { structured, ...run } = await headless({ cwd, prompt: task, model, budget, args: ['--permission-mode', 'acceptEdits'] });
+  const { structured, ...run } = await headless({ cwd, prompt: task, model, budget, trace: true, args: ['--permission-mode', 'acceptEdits'] });
   return run;
 }

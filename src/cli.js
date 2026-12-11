@@ -14,9 +14,9 @@ Usage:
   verderer status [dir]                  show the ledger: active/retired rules, provenance, verdicts
   verderer checkpoint [dir] --model <id> record the model by hand (for tools without a detection adapter)
   verderer verdict <id> <result> [dir] --evidence <text> [--check <text>]
-                                         record an inquest: dead | derivable | needed | encode
-                                         (id prefix is enough; encode needs --check, the lint,
-                                         test, type or hook that would enforce the rule)
+                                         record an inquest: dead | derivable | needed | encode |
+                                         ritual (id prefix is enough; encode needs --check, the
+                                         lint, test, type or hook that would enforce the rule)
   verderer probe <id> [dir] --task <text> [--runs <n>] [--budget <usd>] [--keep] [--record]
                                          run the task with and without the rule, on the
                                          ledger's model, in throwaway worktrees, --runs pairs
@@ -43,9 +43,10 @@ The ledger adapts to how git sees each harness file:
   ignored   → the ledger carries provenance itself; consider tracking the ledger file
 `;
 
-// runner stands in for the agent in tests; left out, probes run Claude Code.
-export async function run(argv, { runner } = {}) {
-  const flags = { runner };
+// runner and judge stand in for the agent and the judge in tests; left out,
+// probes run Claude Code.
+export async function run(argv, { runner, judge } = {}) {
+  const flags = { runner, judge };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--model') flags.model = argv[++i];
@@ -264,12 +265,12 @@ function cmdVerdict(dir, id, result, { evidence, check }) {
     return 0;
   } catch (err) {
     console.error(err.message);
-    console.error('usage: verderer verdict <id> <dead|derivable|needed|encode> [dir] --evidence <text> [--check <text>]');
+    console.error('usage: verderer verdict <id> <dead|derivable|needed|encode|ritual> [dir] --evidence <text> [--check <text>]');
     return 1;
   }
 }
 
-async function cmdProbe(dir, id, { task, budget, runs, keep, record, runner }) {
+async function cmdProbe(dir, id, { task, budget, runs, keep, record, runner, judge }) {
   if (!id || !task) {
     console.error('usage: verderer probe <id> [dir] --task <text> [--runs <n>] [--budget <usd>] [--keep] [--record]');
     console.error('       verderer probe --stale [dir] [--runs <n>] [--budget <usd>] [--record]');
@@ -282,7 +283,7 @@ async function cmdProbe(dir, id, { task, budget, runs, keep, record, runner }) {
 
   let outcome;
   try {
-    outcome = await probe(dir, id, { task, budget, runs, keep, runner });
+    outcome = await probe(dir, id, { task, budget, runs, keep, runner, judge });
   } catch (err) {
     console.error(err.message);
     return 1;
@@ -297,12 +298,13 @@ async function cmdProbe(dir, id, { task, budget, runs, keep, record, runner }) {
   if (failure) console.log(`all runs failed: ${failure}\n`);
   report.pairs.forEach((pair, i) => printPair(pair, i + 1, RULE_VIEW));
 
-  const { judge } = report;
+  const verdict = report.judge;
   console.log(`${pairTally(report)} · $${probeCost(report).toFixed(2)} in all`);
+  if (report.price) console.log(priceText(report.price));
   if (!failure) {
-    console.log(`judge: ${judge.result}`);
-    console.log(indent(judge.evidence));
-    if (judge.check) console.log(`  check: ${judge.check}`);
+    console.log(`judge: ${RULE_READINGS[verdict.result] ?? verdict.result}`);
+    console.log(indent(verdict.evidence));
+    if (verdict.check) console.log(`  check: ${verdict.check}`);
   }
   console.log('');
 
@@ -325,8 +327,17 @@ function printKept(worktrees) {
   if (!worktrees) return;
 
   console.log('worktrees kept:');
-  for (const pair of worktrees) console.log(`  ${pair.control}  ${pair.ablated}`);
+  worktrees.forEach((pair, i) => {
+    console.log(`  pair ${i + 1} control  ${pair.control}`);
+    console.log(`  pair ${i + 1} ablated  ${pair.ablated}`);
+  });
 }
+
+// What a probe's verdict asks of the rule, where the name alone does not say.
+// Three pairs cannot prove a rule useless, so a ritual is a price, not a sentence.
+const RULE_READINGS = {
+  ritual: 'ritual: the agent obeys it and the result was no better for it. Drop it, or keep it knowing its price.',
+};
 
 // What a trap's verdict asks of the note.
 const TRAP_READINGS = {
@@ -384,7 +395,7 @@ async function cmdTrap(dir, spec, { task, budget, runs, keep, record, runner }) 
 
 // Re-run every stale inquest with the task its rule was last probed with,
 // on the model the repo runs on now.
-async function cmdProbeStale(dir, { task, budget, runs, record, runner }) {
+async function cmdProbeStale(dir, { task, budget, runs, record, runner, judge }) {
   if (task) {
     console.error('--stale re-runs each rule with its saved task: drop --task');
     return 1;
@@ -412,7 +423,7 @@ async function cmdProbeStale(dir, { task, budget, runs, record, runner }) {
     console.log(`${rule.id}  ${truncate(rule.text, 80)}`);
 
     try {
-      const { report, path } = await probe(dir, rule.id, { task: rule.probe.task, budget, runs, runner });
+      const { report, path } = await probe(dir, rule.id, { task: rule.probe.task, budget, runs, runner, judge });
       const failure = sharedFailure(report);
       if (failure) {
         console.log(`  all runs failed: ${failure}`);
@@ -421,8 +432,11 @@ async function cmdProbeStale(dir, { task, budget, runs, record, runner }) {
         continue;
       }
 
-      console.log(`  was ${rule.lastVerdict.result} (${reason}) · now ${report.judge.result} · ${pairTally(report)} · $${probeCost(report).toFixed(2)}`);
+      const percent = pricePercent(report.price);
+      const price = percent === null ? '' : ` · ${report.price.sameResult ? 'price' : 'cost'} ${percent}`;
+      console.log(`  was ${rule.lastVerdict.result} (${reason}) · now ${report.judge.result} · ${pairTally(report)} · $${probeCost(report).toFixed(2)}${price}`);
       console.log(indent(report.judge.evidence));
+      if (RULE_READINGS[report.judge.result]) console.log(`  ${RULE_READINGS[report.judge.result]}`);
       if (report.judge.check) console.log(`  check: ${report.judge.check}`);
       conclude(dir, report, path, record);
     } catch (err) {
@@ -451,7 +465,9 @@ export function conclude(dir, report, path, record) {
     return;
   }
 
-  const evidence = `probe: ${judge.evidence} (${relative(dir, path)})`;
+  // A ritual is paid for and buys nothing, so its evidence names what it costs.
+  const price = judge.result === 'ritual' && report.price ? ` · ${priceText(report.price)}` : '';
+  const evidence = `probe: ${judge.evidence}${price} (${relative(dir, path)})`;
   const { check } = judge;
 
   if (!record) {
@@ -470,6 +486,31 @@ export function conclude(dir, report, path, record) {
 function probeCost(report) {
   const costs = report.pairs.flatMap(({ arms, judge }) => [arms.control.cost, arms.ablated.cost, judge.cost]);
   return costs.reduce((sum, cost) => sum + (cost ?? 0), 0);
+}
+
+// What the rule adds to a run, control minus ablated, signed: +$0.13 a run
+// (+22%) · +3 turns · mean of 3 pairs. It is a price only when both runs
+// delivered the same thing; otherwise the difference may be more work done.
+export function priceText(price) {
+  const percent = pricePercent(price);
+  const cost = signed(price.control.cost - price.ablated.cost, (v) => `$${v.toFixed(2)}`);
+  const turns = Number(Math.abs(price.control.turns - price.ablated.turns).toFixed(1));
+  const turnText = signed(price.control.turns - price.ablated.turns, () => `${turns} turn${turns === 1 ? '' : 's'}`);
+  const pairs = `${price.pairs} pair${price.pairs === 1 ? '' : 's'}`;
+
+  const line = `${cost} a run${percent === null ? '' : ` (${percent})`} · ${turnText} · mean of ${pairs}`;
+
+  return price.sameResult ? `price of the rule: ${line}` : `with the rule: ${line} · not a price: the runs delivered different results`;
+}
+
+// The rule's cost as a share of a run without it; null when that is unknown or free.
+function pricePercent(price) {
+  if (!(price?.ablated.cost > 0)) return null;
+  return signed(((price.control.cost - price.ablated.cost) / price.ablated.cost) * 100, (v) => `${Math.round(v)}%`);
+}
+
+function signed(value, format) {
+  return `${value < 0 ? '-' : '+'}${format(Math.abs(value))}`;
 }
 
 // A pair is judged when the judge returned observations; the rest were dropped.
@@ -511,7 +552,8 @@ function printPair(pair, n, { field, control, ablated }) {
 
   const cost = judge.cost === null ? '' : ` · $${judge.cost.toFixed(2)}`;
   const { observed } = judge;
-  console.log(observed ? `judge${cost}: control ${observed.control[field]} · ablated ${observed.ablated[field]}` : `dropped: ${judge.evidence}`);
+  const better = observed?.better ? ` · better: ${observed.better}` : '';
+  console.log(observed ? `judge${cost}: control ${observed.control[field]} · ablated ${observed.ablated[field]}${better}` : `dropped: ${judge.evidence}`);
   console.log('');
 }
 

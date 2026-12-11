@@ -102,8 +102,9 @@ export function staleVerdicts(ledger) {
 }
 
 // encode: a mechanical check (lint, test, type, hook, CI step) could enforce
-// the rule, so the rule should become that check.
-export const VERDICTS = ['dead', 'derivable', 'needed', 'encode'];
+// the rule, so the rule should become that check. ritual: the agent obeys it,
+// and the result was no better for it.
+export const VERDICTS = ['dead', 'derivable', 'needed', 'encode', 'ritual'];
 
 // Stamp a verdict on one rule, found by id prefix (like a git sha).
 // The verdict records the ledger's current model so a later model change

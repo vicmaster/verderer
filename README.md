@@ -6,7 +6,7 @@ A verderer was the officer of the royal forest: he kept its law, held inquests, 
 
 ## The problem
 
-Every harness rule is a patch over a model weakness, frozen at the moment you wrote it. Models improve; the repo matures until the code itself carries the convention; the rules stay — costing tokens every session, and sometimes actively fighting a model that outgrew them. The common answer is ritual: delete everything every six months and see what breaks. Verderer replaces the ritual with a ledger and evidence.
+Every harness rule is a patch over a model weakness, frozen at the moment you wrote it. Models improve; the repo matures until the code itself carries the convention; the rules stay — costing tokens every session, and sometimes actively fighting a model that outgrew them. The common answer is a purge: delete everything every six months and see what breaks. Verderer replaces the purge with a ledger and evidence.
 
 Validated on a real repo before a line of this tool existed: of 3 long-standing `CLAUDE.md` rules probed by ablation, 1 was dead (the model derived the convention from neighboring code and said so), 1 was derivable (kept as cheap insurance against an expensive miss), and 1 reduced to a single clause — everything else it stated, the model already did unaided. ~1 hour, 3 headless runs.
 
@@ -55,16 +55,23 @@ Probes run on Claude Code, so a ledger whose model was detected from Codex sessi
 
 Pick a task that forces the decision the rule is about: for "name files in kebab-case", ask for a new module. Each run is capped by `--budget` (USD, default 2, per run), edits are auto-accepted, and only project settings load, so a copy of the rule in `~/.claude/CLAUDE.md` can't leak into the ablated run. Probe sessions aren't saved, so they never count toward model detection.
 
-Then a judge (same model, no tools, nothing but the rule, the task and the pair's two runs) reads each pair blind. It sees them as A and B, in a random order, and never learns which one had the rule. A judge that knew could read the difference it expects into the diffs. Lines of a final message that name a harness file ("as CLAUDE.md says…") are hidden from it, in both runs; the report keeps them. For each run it reports whether the rule was followed, broken or never came up, with a sentence of evidence; for the rule itself, whether a miss would be costly and which check, if any, could catch one.
+Then a judge (same model, no tools, nothing but the rule, the task and the pair's two runs) reads each pair blind. It sees them as A and B, in a random order, and never learns which one had the rule. A judge that knew could read the difference it expects into the diffs. For each run it gets the final message, the diff, and the steps: every tool call the run made, in order, with what it touched (`Read src/user-store.js`, `Bash npm test`), and `(denied)` on a call that was refused. A rule about how to work (re-read what you edit, plan first, delegate) leaves no mark in the diff, so it is judged from the steps; a rule about the result is judged from the diff. Lines of a final message that name a harness file ("as CLAUDE.md says…") are hidden from it, and so are steps that touched one, in both runs; the report keeps them.
+
+For each run the judge reports whether the rule was followed, broken or never came up, with a sentence of evidence. For the pair, which run delivered the better result, or neither: what was delivered, not how. A result that has what the rule asks for (a kebab-case name) beats one that lacks it. And whether a step the rule itself asks for was refused in either run. For the rule itself, whether a miss would be costly and which check, if any, could catch one.
 
 A pair with a failed run is dropped without judging it, and so is one whose judge failed. Verderer tallies the rest into one verdict:
 
 - fewer than two pairs judged (one, with `--runs 1`) → **inconclusive**
 - the control run didn't follow the rule in most pairs, or the ablated run never touched it in most → **inconclusive**: the task tested nothing, so try a sharper one
+- the ablated run broke the rule in more pairs than the control run did, and in no pair did the control run deliver better → **ritual**: the agent obeys the rule, and the result is no better for it. Two guards: never when most judgments call a miss costly, and never when a pair had a denied step the rule asks for (a check that wasn't allowed to run couldn't have changed the result). Other denied steps don't count: agents try a command near the end whether a rule asks for it or not
 - the ablated run broke the rule in more pairs than the control run did → **needed**, or **encode** when the judge named a check
 - otherwise → **dead**, or **derivable** when most judgments call a miss costly
 
-The evidence leads with the tally, then quotes one pair that decided it. The report keeps every pair: its two runs, which one the judge saw as A and which as B, and the judge's raw answer, so you can trace the verdict back to every run.
+One pair where the run with the rule delivered better is enough to keep it out of ritual: that may be the rare miss the rule exists for. Three pairs can't prove a rule useless, so a ritual verdict says what the rule costs, not that it must go.
+
+Every probe also prices the rule: the mean cost and turns of a run with it against a run without, over the pairs where both runs finished. A rule about how to work usually costs something; the question is what it buys. The difference is the rule's price only when both runs delivered the same thing, so when the judge found one run better in any pair, the line reads `with the rule: … · not a price` instead. In one real probe of "read every edited file back", the runs without the rule also wrote a test: they cost 19% more, for more work.
+
+The evidence leads with the tally, then quotes one pair that decided it. The report keeps every pair: its two runs with their steps, which one the judge saw as A and which as B, and the judge's raw answer, so you can trace the verdict back to every run.
 
 ```
 pair 1
@@ -72,22 +79,34 @@ control (full harness) · $0.41 · 6 turns
   src/user-store.js | 12 ++++++++++++
 ablated (rule removed) · $0.38 · 5 turns
   src/userStore.js | 12 ++++++++++++
-judge · $0.02: control followed · ablated broke
+judge · $0.02: control followed · ablated broke · better: control
 
 pair 2 …
 pair 3 …
 
 3 of 3 pair(s) judged · $2.43 in all
+with the rule: +$0.03 a run (+8%) · +1 turn · mean of 3 pairs · not a price: the runs delivered different results
 judge: needed
-  control followed 3/3 · ablated broke 3/3: Followed the camelCase neighbors and created src/userStore.js.
+  control followed 3/3 · ablated broke 3/3 · control better 3/3: Followed the camelCase neighbors and created src/userStore.js.
 
 read the diffs in the report, then record it (or overrule it):
-  verderer verdict 25a4806f needed --evidence 'probe: control followed 3/3 · ablated broke 3/3: … (.claude/verderer-probes/…)'
+  verderer verdict 25a4806f needed --evidence 'probe: control followed 3/3 · ablated broke 3/3 · control better 3/3: … (.claude/verderer-probes/…)'
 ```
 
-For encode, the ready command carries the judge's check as `--check`. Pass `--record` to save the proposal as the verdict directly. Either way nothing touches the harness: pruning stays your call.
+A rule about process can come out the other way:
 
-Diffs, results, costs and the judgments go to `.claude/verderer-probes/<id>/<timestamp>.json`; the worktrees are removed unless you pass `--keep`, which prints every path.
+```
+3 of 3 pair(s) judged · $4.10 in all
+price of the rule: +$0.13 a run (+22%) · +3 turns · mean of 3 pairs
+judge: ritual: the agent obeys it and the result was no better for it. Drop it, or keep it knowing its price.
+  control followed 3/3 · ablated broke 3/3 · control better 0/3: Edited src/store.js and finished without reading it back.
+```
+
+For encode, the ready command carries the judge's check as `--check`; for ritual, the evidence carries the price. Pass `--record` to save the proposal as the verdict directly. Either way nothing touches the harness: pruning stays your call.
+
+A rule that needs commands ("run the tests after every edit") can only be judged a ritual where the project's own settings let those commands run. Probe runs auto-accept edits, not commands, so without an allow rule in `.claude/settings.json` the command is denied, and a pair with a denied step the rule asks for never counts toward ritual.
+
+Diffs, results, costs and the judgments go to `.claude/verderer-probes/<id>/<timestamp>.json`; the worktrees are removed unless you pass `--keep`, which prints every path, labeled control or ablated. The directories themselves have random names, so a path the agent prints can't tell the judge which run it is reading.
 
 ## Traps
 
@@ -148,7 +167,7 @@ Then re-run the inquests in one go. A conclusive probe keeps its task on the rul
 re-running 1 stale inquest(s) on claude-fable-5-1
 
 25a4806f40cd  Name every new source file in kebab-case (user-store.js, not userStore.js).
-  was needed (judged on claude-fable-5) · now needed · 3 of 3 pair(s) judged · $2.43
+  was needed (judged on claude-fable-5) · now needed · 3 of 3 pair(s) judged · $2.43 · cost +8%
   …
 ```
 
@@ -198,7 +217,7 @@ It only reads: no ledger write, no harness edit. Never opened in the logs you ha
 }
 ```
 
-Four verdicts: **dead** (the model does it unaided), **derivable** (unaided but an expensive miss — keeping it is cheap insurance), **needed**, and **encode** (needed, but a mechanical check could enforce it, so the rule should become that check). Blast radius is a judgment call, so verderer reports and you decide; it never auto-deletes a rule.
+Five verdicts: **dead** (the model does it unaided), **derivable** (unaided but an expensive miss — keeping it is cheap insurance), **needed**, **encode** (needed, but a mechanical check could enforce it, so the rule should become that check), and **ritual** (the agent obeys it and breaks it without the text, but the result is no better for it: never for a costly miss, never when a denied step the rule asks for kept it from running). Blast radius is a judgment call, so verderer reports and you decide; it never auto-deletes a rule.
 
 `verderer verdict` records one: it stamps today's date, the ledger's current model and the rule's wording, so a model change or a rewording flags it as stale. Evidence is required.
 
