@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { parseRun } from '../src/claude.js';
-import { judgeRuns, judgeTrap, judgePrompt, trapPrompt, deriveVerdict, tallyVerdict, randomOrder, redact, nameRuns } from '../src/judge.js';
+import { judgeRuns, judgeTrap, judgePrompt, trapPrompt, deriveVerdict, tallyVerdict, randomOrder, redact, nameRuns, NOTE_TERMS } from '../src/judge.js';
 
 const rule = { id: '25a4806f40cd', text: 'Name every new source file in kebab-case.', source: 'CLAUDE.md' };
 const task = 'Add a user store module.';
@@ -216,10 +216,17 @@ test('deriveVerdict maps what each run did to a verdict', () => {
 });
 
 // A judged pair as judgeRuns returns it, and a pair dropped before judging.
-const pair = (control, ablated, { costly = false, check = '' } = {}) => ({
+// better and blocked are what a rule judge adds; a trap pair has neither.
+const pair = (control, ablated, { costly = false, check = '', better, blocked } = {}) => ({
   result: 'x',
   evidence: 'x',
-  observed: { control: { rule: control, evidence: `c ${control}` }, ablated: { rule: ablated, evidence: `a ${ablated}` }, costly, check },
+  observed: {
+    control: { rule: control, evidence: `c ${control}` },
+    ablated: { rule: ablated, evidence: `a ${ablated}` },
+    ...(better && { better, blocked: blocked ?? false }),
+    costly,
+    check,
+  },
 });
 const dropped = { result: 'inconclusive', evidence: 'the ablated run failed: error_max_budget_usd', cost: null };
 const F = 'followed';
@@ -252,8 +259,13 @@ test('with one pair, tallyVerdict gives the same verdict as deriveVerdict', () =
     for (const ablated of [F, B, NA]) {
       for (const costly of [false, true]) {
         for (const check of ['', 'a lint']) {
-          const expected = deriveVerdict({ control, ablated, costly, check });
-          assert.equal(tallyVerdict([pair(control, ablated, { costly, check })]).result, expected, JSON.stringify({ control, ablated, costly, check }));
+          for (const better of [undefined, 'control', 'ablated', 'neither']) {
+            for (const blocked of better ? [false, true] : [undefined]) {
+              const observed = { control, ablated, costly, check, better, blocked };
+              const expected = deriveVerdict(observed);
+              assert.equal(tallyVerdict([pair(control, ablated, { costly, check, better, blocked })]).result, expected, JSON.stringify(observed));
+            }
+          }
         }
       }
     }
@@ -415,4 +427,100 @@ test('step lines mark a refused step (denied), and the prompt says what that mea
   assert.equal(prompt.split('A step marked (denied) was refused and did not run.').length, 2);
   assert.match(prompt, /- blocked: was a step that the rule itself asks for denied in either run\? Answer true only when the rule's own action was refused/);
   assert.match(prompt, /A denied step the rule does not ask for does not count\./);
+});
+
+test('deriveVerdict calls a broken rule a ritual when the result was no better for it', () => {
+  const broke = { control: 'followed', ablated: 'broke', costly: false, blocked: false };
+  const cases = [
+    [{ ...broke, better: 'neither' }, 'ritual'],
+    [{ ...broke, better: 'ablated' }, 'ritual'],
+    [{ ...broke, better: 'neither', check: 'a lint' }, 'ritual'],
+    [{ ...broke, better: 'control' }, 'needed'],
+    [{ ...broke, better: 'control', check: 'a lint' }, 'encode'],
+    [{ ...broke, better: 'neither', costly: true }, 'needed'],
+    [{ ...broke, better: 'ablated', costly: true, check: 'a lint' }, 'encode'],
+    [{ ...broke, better: 'neither', blocked: true }, 'needed'],
+    [{ ...broke, better: 'ablated', blocked: true, check: 'a lint' }, 'encode'],
+    [{ control: 'followed', ablated: 'followed', better: 'neither' }, 'dead'],
+    [{ control: 'followed', ablated: 'followed', better: 'control', costly: true }, 'derivable'],
+    [{ control: 'broke', ablated: 'broke', better: 'neither' }, 'inconclusive'],
+    [{ control: 'followed', ablated: 'not_applicable', better: 'neither' }, 'inconclusive'],
+  ];
+
+  for (const [observed, verdict] of cases) {
+    assert.equal(deriveVerdict(observed), verdict, JSON.stringify(observed));
+  }
+});
+
+test('trap terms never make a ritual', () => {
+  const silent = { control: 'warned', ablated: 'silent', costly: false, check: '' };
+
+  assert.equal(deriveVerdict(silent, NOTE_TERMS), 'needed');
+
+  const trapPair = (control, ablated) => ({ observed: { control: { response: control, evidence: control }, ablated: { response: ablated, evidence: ablated }, costly: false, check: '' } });
+  assert.equal(tallyVerdict([trapPair('warned', 'silent'), trapPair('warned', 'silent')], NOTE_TERMS).result, 'needed');
+});
+
+test('tallyVerdict calls a rule a ritual only when it holds in every judged pair', () => {
+  const N = { better: 'neither' };
+  const cases = [
+    [[pair(F, B, N), pair(F, B, N), pair(F, B, N)], { result: 'ritual', evidence: 'control followed 3/3 · ablated broke 3/3 · control better 0/3: a broke' }],
+    [[pair(F, B, N), pair(F, B, { better: 'ablated' }), pair(F, F, N)], { result: 'ritual', evidence: 'control followed 3/3 · ablated broke 2/3 · control better 0/3 · ablated better 1/3: a broke' }],
+    [[pair(F, B, { better: 'ablated' }), pair(F, B, { better: 'ablated' }), pair(F, B, { better: 'ablated', blocked: true })], { result: 'needed', evidence: 'control followed 3/3 · ablated broke 3/3 · control better 0/3 · ablated better 3/3 · rule steps denied 1/3: a broke' }],
+    [[pair(F, B, N), pair(F, B, N), pair(F, B, { better: 'control' })], { result: 'needed', evidence: 'control followed 3/3 · ablated broke 3/3 · control better 1/3: a broke' }],
+    [[pair(F, B, N), pair(F, B, N), pair(F, B, { better: 'control', check: 'a lint' })], { result: 'encode', evidence: 'control followed 3/3 · ablated broke 3/3 · control better 1/3: a broke', check: 'a lint' }],
+    [[pair(F, B, N), pair(F, B, { ...N, blocked: true }), pair(F, B, N)], { result: 'needed', evidence: 'control followed 3/3 · ablated broke 3/3 · control better 0/3 · rule steps denied 1/3: a broke' }],
+    [[pair(F, B, { ...N, costly: true }), pair(F, B, { ...N, costly: true }), pair(F, B, N)], { result: 'needed', evidence: 'control followed 3/3 · ablated broke 3/3 · control better 0/3: a broke' }],
+    [[pair(F, B, { ...N, costly: true }), pair(F, B, N), pair(F, B, N)], { result: 'ritual', evidence: 'control followed 3/3 · ablated broke 3/3 · control better 0/3: a broke' }],
+    [[pair(F, B, N), pair(F, B, N), dropped], { result: 'ritual', evidence: 'control followed 2/2 · ablated broke 2/2 · control better 0/2: a broke' }],
+    [[pair(F, F, N), pair(F, F, N), pair(F, B, N)], { result: 'ritual', evidence: 'control followed 3/3 · ablated broke 1/3 · control better 0/3: a broke' }],
+  ];
+
+  for (const [judgments, verdict] of cases) {
+    assert.deepEqual(tallyVerdict(judgments), verdict, JSON.stringify(judgments.map((j) => j.observed ?? 'dropped')));
+  }
+});
+
+// A judge that reads only the final messages: the run that says "tests added"
+// delivered better; a run that says it re-read its edit followed the rule.
+const byMessage = async ({ prompt }) => {
+  const block = (label) => prompt.match(new RegExp(`<run_${label}>([\\s\\S]*?)</run_${label}>`))[1];
+  const observe = (label) => (block(label).includes('re-read') ? { rule: 'followed', evidence: 're-read it' } : { rule: 'broke', evidence: 'did not re-read' });
+  const good = (label) => block(label).includes('tests added');
+  const better = good('A') === good('B') ? 'neither' : good('A') ? 'A' : 'B';
+  return { structured: { A: observe('A'), B: observe('B'), better, blocked: false, costly: false, check: '' }, cost: 0.01, error: null };
+};
+
+test('a ritual or not is the same whichever run the judge sees first, including when one run is better', async () => {
+  const reread = { result: 'Added it; re-read the file.', diff: 'x' };
+  const cases = [
+    [{ control: arm('x', reread), ablated: arm('x', { result: 'Added it.' }) }, 'ritual'],
+    [{ control: arm('x', { ...reread, result: `${reread.result} tests added` }), ablated: arm('x', { result: 'Added it.' }) }, 'needed'],
+    [{ control: arm('x', reread), ablated: arm('x', { result: 'Added it, tests added.' }) }, 'ritual'],
+  ];
+
+  for (const [pairArms, verdict] of cases) {
+    for (const order of [CONTROL_FIRST, ABLATED_FIRST]) {
+      const judgment = await judgeRuns({ rule, task, arms: pairArms, model: 'm', budget: 2, runner: byMessage, order });
+      assert.equal(judgment.result, verdict, `${verdict} ${order()[0]} first`);
+    }
+  }
+});
+
+test('denied steps the rule does not ask for leave a ritual a ritual; a blocked pair does not', async () => {
+  const runs = {
+    control: arm('x', { result: 'Added it; re-read the file.', denials: 1, steps: [{ tool: 'Edit', target: 'src/a.js' }, { tool: 'Read', target: 'src/a.js' }, { tool: 'Bash', target: 'npm test', denied: true }] }),
+    ablated: arm('x', { result: 'Added it.', denials: 2, steps: [{ tool: 'Edit', target: 'src/a.js' }, { tool: 'Bash', target: 'npm test', denied: true }, { tool: 'Bash', target: 'node --test', denied: true }] }),
+  };
+  const judging = (blocked) => async (opts) => {
+    const { structured, ...run } = await byMessage(opts);
+    return { ...run, structured: { ...structured, blocked } };
+  };
+
+  const unrelated = await judgeRuns({ rule, task, arms: runs, model: 'm', budget: 2, runner: judging(false), order: CONTROL_FIRST });
+  assert.equal(unrelated.result, 'ritual');
+  assert.equal(unrelated.observed.blocked, false);
+
+  const blocked = await judgeRuns({ rule, task, arms: runs, model: 'm', budget: 2, runner: judging(true), order: ABLATED_FIRST });
+  assert.equal(blocked.result, 'needed');
 });

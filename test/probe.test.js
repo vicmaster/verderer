@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execSync } from 'node:child_process';
 import { parseRules, ruleId } from '../src/parse.js';
-import { ablate, probe, staleQueue } from '../src/probe.js';
+import { ablate, probe, staleQueue, rulePrice } from '../src/probe.js';
 import { judgeRuns } from '../src/judge.js';
 import { saveLedger, loadLedger } from '../src/ledger.js';
 
@@ -123,7 +123,7 @@ test('probe runs three pairs by default and tallies one verdict', async (t) => {
   }
 
   assert.equal(report.rule.id, KEBAB_RULE);
-  assert.deepEqual(report.judge, { result: 'needed', evidence: 'control followed 3/3 · ablated broke 3/3: named the file userStore.js', cost: 0.75 });
+  assert.deepEqual(report.judge, { result: 'needed', evidence: 'control followed 3/3 · ablated broke 3/3 · control better 3/3: named the file userStore.js', cost: 0.75 });
 
   assert.equal(path, join(dir, '.claude', 'verderer-probes', KEBAB_RULE, '2026-11-09T10-00-00.json'));
   assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), report);
@@ -162,7 +162,7 @@ test('a failed run drops only its pair, without calling the judge for it', async
   assert.equal(judged.length, 2);
   assert.deepEqual(report.pairs[1].judge, { result: 'inconclusive', evidence: 'the ablated run failed: error_max_budget_usd', cost: null });
   assert.equal(report.judge.result, 'needed');
-  assert.match(report.judge.evidence, /^control followed 2\/2 · ablated broke 2\/2: /);
+  assert.match(report.judge.evidence, /^control followed 2\/2 · ablated broke 2\/2 · control better 2\/2: /);
   assert.equal(report.judge.cost, 0.5);
 });
 
@@ -208,7 +208,7 @@ test('each pair in the report records which run the blind judge saw as A and B',
   const saved = JSON.parse(readFileSync(path, 'utf8'));
 
   assert.equal(report.judge.result, 'needed');
-  assert.equal(saved.judge.evidence, 'control followed 1/1 · ablated broke 1/1: wrote userStore.js');
+  assert.equal(saved.judge.evidence, 'control followed 1/1 · ablated broke 1/1 · control better 1/1: wrote userStore.js');
   assert.deepEqual(saved.pairs[0].judge.labels, { A: 'ablated', B: 'control' });
   assert.deepEqual(saved.pairs[0].judge.answer, answer);
   assert.equal(saved.pairs[0].judge.evidence, 'control: wrote user-store.js · ablated: wrote userStore.js');
@@ -350,4 +350,46 @@ test('no worktree path tells the judge which arm it is reading', async (t) => {
   } finally {
     worktrees.flatMap(Object.values).forEach((p) => execSync(`git worktree remove --force ${p}`, { cwd: dir }));
   }
+});
+
+const priced = (control, ablated) => ({ arms: { control: { cost: null, turns: null, error: null, ...control }, ablated: { cost: null, turns: null, error: null, ...ablated } } });
+
+test('rulePrice is the mean cost and turns of each arm, over the pairs where both ran', () => {
+  const pairs = [
+    priced({ cost: 0.6, turns: 8 }, { cost: 0.5, turns: 5 }),
+    priced({ cost: 0.8, turns: 10 }, { cost: 0.6, turns: 6 }),
+    priced({ cost: 2, turns: 9, error: 'error_max_budget_usd' }, { cost: 0.4, turns: 4 }),
+    priced({ cost: 0.7, turns: 7 }, { cost: null, turns: null, error: 'claude not found on PATH' }),
+  ];
+
+  const price = rulePrice(pairs);
+
+  assert.equal(price.pairs, 2);
+  assert.ok(Math.abs(price.control.cost - 0.7) < 1e-9);
+  assert.ok(Math.abs(price.ablated.cost - 0.55) < 1e-9);
+  assert.deepEqual([price.control.turns, price.ablated.turns], [9, 5.5]);
+});
+
+test('rulePrice is null when no pair has two finished runs with a known cost', () => {
+  assert.equal(rulePrice([]), null);
+  assert.equal(rulePrice([priced({ cost: 0.5, turns: 3, error: 'x' }, { cost: 0.5, turns: 3 }), priced({ cost: 0.5, turns: 3 }, { cost: null, turns: 3 })]), null);
+});
+
+test('every probe report carries the price of the rule, whatever the verdict', async (t) => {
+  const dir = repoWithLedger(t);
+
+  const { report, path } = await probe(dir, KEBAB_RULE, { task: 'add a user store module', runs: 2, runner: kebabAgent([]), judge: fakeJudge });
+
+  assert.deepEqual(report.price, { pairs: 2, control: { cost: 0.5, turns: 3 }, ablated: { cost: 0.5, turns: 3 }, sameResult: false });
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).price, report.price);
+});
+
+test('the cost difference is a price only when every judged priced pair delivered alike', () => {
+  const judged = (better) => ({ ...priced({ cost: 0.6, turns: 6 }, { cost: 0.5, turns: 5 }), judge: { observed: { better } } });
+  const dropped = { ...priced({ cost: 0.6, turns: 6 }, { cost: 0.5, turns: 5 }), judge: { result: 'inconclusive' } };
+
+  assert.equal(rulePrice([judged('neither'), judged('neither'), dropped]).sameResult, true);
+  assert.equal(rulePrice([judged('neither'), judged('ablated')]).sameResult, false);
+  assert.equal(rulePrice([judged('control')]).sameResult, false);
+  assert.equal(rulePrice([dropped]).sameResult, false, 'no judged pair says nothing about the results');
 });

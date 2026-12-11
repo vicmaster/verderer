@@ -170,10 +170,16 @@ export function nameRuns(sentence, labels) {
 }
 
 // The verdict from what each run did with the rule. Only a control run that
-// followed it and an ablated run that touched it test anything.
-export function deriveVerdict({ control, ablated, costly, check }, terms = RULE_TERMS) {
+// followed it and an ablated run that touched it test anything. A rule the
+// agent obeys and breaks without the text, for a result no better, is a
+// ritual: it is paid for every run and buys nothing. Not when a miss is
+// costly, and not when a step the rule asks for was refused (blocked): a
+// check that could not run could not have changed the result. Trap terms
+// have no better.
+export function deriveVerdict({ control, ablated, better, blocked, costly, check }, terms = RULE_TERMS) {
   if (control !== terms.followed || ablated === 'not_applicable') return 'inconclusive';
   if (ablated === terms.followed) return costly ? 'derivable' : 'dead';
+  if ((better === 'neither' || better === 'ablated') && !costly && !blocked) return 'ritual';
   return check ? 'encode' : 'needed';
 }
 
@@ -183,7 +189,9 @@ const SAYS = { not_applicable: 'not applicable' };
 // failed has no observations and is left out. It takes two judged pairs to
 // outvote one odd run (one when only one ran); with a single pair this gives
 // the same verdict as deriveVerdict. Ties count as no majority. terms says
-// which words play followed and broke, for rules or for notes.
+// which words play followed and broke, for rules or for notes. A ritual must
+// hold in every judged pair: one pair where the control run delivered better
+// may be the rare miss the rule exists for.
 export function tallyVerdict(judgments, terms = RULE_TERMS) {
   const { field, followed, broke } = terms;
   const judged = judgments.filter((j) => j.observed).map((j) => j.observed);
@@ -211,9 +219,18 @@ export function tallyVerdict(judgments, terms = RULE_TERMS) {
   const check = judged.map((o) => o.check).find(Boolean);
   const isBroken = count('ablated', broke) > count('control', broke);
   const deciding = isBroken ? broke : followed;
-  const evidence = `${tally('control', followed)} · ${tally('ablated', deciding)}: ${cite('ablated', (said) => said === deciding)}`;
+  const quote = `: ${cite('ablated', (said) => said === deciding)}`;
+  const tallied = `${tally('control', followed)} · ${tally('ablated', deciding)}`;
 
-  if (!isBroken) return { result: costly ? 'derivable' : 'dead', evidence };
+  if (!isBroken) return { result: costly ? 'derivable' : 'dead', evidence: tallied + quote };
+
+  const compared = judged.every((o) => o.better);
+  const controlBetter = judged.filter((o) => o.better === 'control').length;
+  const ablatedBetter = judged.filter((o) => o.better === 'ablated').length;
+  const blocked = judged.filter((o) => o.blocked).length;
+  const evidence = tallied + (compared ? ` · control better ${controlBetter}/${n}` : '') + (ablatedBetter > 0 ? ` · ablated better ${ablatedBetter}/${n}` : '') + (blocked > 0 ? ` · rule steps denied ${blocked}/${n}` : '') + quote;
+
+  if (compared && controlBetter === 0 && blocked === 0 && !costly) return { result: 'ritual', evidence };
   return check ? { result: 'encode', evidence, check } : { result: 'needed', evidence };
 }
 

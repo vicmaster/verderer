@@ -58,6 +58,7 @@ export async function probe(dir, prefix, { task, budget = 2, runs = 3, keep = fa
     date: now.toISOString(),
     runs,
     judge: { ...tallyVerdict(pairs.map((p) => p.judge)), cost: sumCosts(pairs.map((p) => p.judge.cost)) },
+    price: rulePrice(pairs),
     pairs,
   };
 
@@ -139,6 +140,24 @@ export function plantFiles(root, files) {
 export function sumCosts(costs) {
   const known = costs.filter((cost) => cost !== null && cost !== undefined);
   return known.length === 0 ? null : known.reduce((sum, cost) => sum + cost, 0);
+}
+
+// What a run costs with the rule (control) and without it (ablated): the
+// mean cost and turns of each arm, over the pairs where both runs finished
+// with a known cost. null when no pair did. The difference is the rule's
+// price only when both runs delivered the same thing: sameResult, when the
+// judge found neither better in every one of those pairs it judged.
+export function rulePrice(pairs) {
+  const known = (arm) => !arm.error && Number.isFinite(arm.cost) && Number.isFinite(arm.turns);
+  const priced = pairs.filter(({ arms }) => known(arms.control) && known(arms.ablated));
+  if (priced.length === 0) return null;
+
+  const mean = (arm, field) => priced.reduce((sum, { arms }) => sum + arms[arm][field], 0) / priced.length;
+  const arm = (name) => ({ cost: mean(name, 'cost'), turns: mean(name, 'turns') });
+  const verdicts = priced.map((p) => p.judge?.observed?.better).filter(Boolean);
+  const sameResult = verdicts.length > 0 && verdicts.every((better) => better === 'neither');
+
+  return { pairs: priced.length, control: arm('control'), ablated: arm('ablated'), sameResult };
 }
 
 // Stale verdicts split by whether a saved task can re-run their inquest.

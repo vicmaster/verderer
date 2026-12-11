@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execSync } from 'node:child_process';
-import { run, conclude } from '../src/cli.js';
+import { run, conclude, priceText } from '../src/cli.js';
+import { judgeRuns } from '../src/judge.js';
 import { saveLedger, loadLedger } from '../src/ledger.js';
 import { parseRun } from '../src/claude.js';
 import { parseRules } from '../src/parse.js';
@@ -49,7 +50,7 @@ test('verdict refuses encode without --check and saves nothing', async (t) => {
 
   assert.equal(code, 1);
   assert.match(printed(), /encode verdict needs --check/);
-  assert.match(printed(), /<dead\|derivable\|needed\|encode>/);
+  assert.match(printed(), /<dead\|derivable\|needed\|encode\|ritual>/);
   assert.equal(loadLedger(dir).rules[0].lastVerdict, null);
 });
 
@@ -185,4 +186,93 @@ test('runs that failed in different ways are not one setup problem', async (t) =
 
   assert.doesNotMatch(printed(), /all runs failed/);
   assert.match(printed(), /judge: inconclusive/);
+});
+
+test('verdict records ritual, and refuses a --check with it', async (t) => {
+  const dir = ledgerDir(t);
+  const printed = output(t);
+
+  assert.equal(await run(['verdict', '25a4', 'ritual', dir, '--evidence', 'no better for it', '--check', 'a lint']), 1);
+  assert.match(printed(), /--check goes only with an encode verdict/);
+  assert.equal(loadLedger(dir).rules[1].lastVerdict, null);
+
+  assert.equal(await run(['verdict', '25a4', 'ritual', dir, '--evidence', 'no better for it']), 0);
+  assert.equal(loadLedger(dir).rules[1].lastVerdict.result, 'ritual');
+});
+
+test('priceText signs the difference the rule makes to a run', () => {
+  const price = (control, ablated, pairs = 3) => ({ pairs, control, ablated, sameResult: true });
+
+  assert.equal(priceText(price({ cost: 0.72, turns: 9 }, { cost: 0.59, turns: 6 })), 'price of the rule: +$0.13 a run (+22%) · +3 turns · mean of 3 pairs');
+  assert.equal(priceText(price({ cost: 0.5, turns: 4 }, { cost: 0.6, turns: 5.5 }, 1)), 'price of the rule: -$0.10 a run (-17%) · -1.5 turns · mean of 1 pair');
+  assert.equal(priceText(price({ cost: 0.1, turns: 2 }, { cost: 0, turns: 2 })), 'price of the rule: +$0.10 a run · +0 turns · mean of 3 pairs');
+  assert.equal(priceText(price({ cost: 0.3, turns: 6 }, { cost: 0.3, turns: 5 })), 'price of the rule: +$0.00 a run (+0%) · +1 turn · mean of 3 pairs');
+  assert.equal(priceText(price({ cost: 0.3, turns: 4 }, { cost: 0.3, turns: 5 })), 'price of the rule: +$0.00 a run (+0%) · -1 turn · mean of 3 pairs');
+
+  const different = { ...price({ cost: 0.28, turns: 5.7 }, { cost: 0.35, turns: 10 }), sameResult: false };
+  assert.equal(priceText(different), 'with the rule: -$0.07 a run (-20%) · -4.3 turns · mean of 3 pairs · not a price: the runs delivered different results');
+});
+
+// Writes the kebab-case name only when the harness asks for it; the rule
+// costs a tenth of a dollar and three turns more.
+const pricedAgent = async ({ cwd }) => {
+  const kebab = readFileSync(join(cwd, 'CLAUDE.md'), 'utf8').includes('kebab-case');
+  writeFileSync(join(cwd, kebab ? 'user-store.js' : 'userStore.js'), 'export {};\n');
+  return kebab ? { result: 'done', cost: 0.6, turns: 6, denials: 0, error: null } : { result: 'done', cost: 0.5, turns: 3, denials: 0, error: null };
+};
+
+// Sees the rule broken without the text and both results as good as each other.
+const noBetter = (opts) => judgeRuns({
+  ...opts,
+  runner: async ({ prompt }) => {
+    const observe = (label) => (prompt.match(new RegExp(`<run_${label}>([\\s\\S]*?)</run_${label}>`))[1].includes('userStore.js')
+      ? { rule: 'broke', evidence: 'wrote userStore.js' }
+      : { rule: 'followed', evidence: 'wrote user-store.js' });
+    return { structured: { A: observe('A'), B: observe('B'), better: 'neither', blocked: false, costly: false, check: '' }, cost: 0.02, error: null };
+  },
+});
+
+test('a probe prints the price of the rule, which run did better, and a ritual\'s reading', async (t) => {
+  const { dir, id } = probeRepo(t);
+  const printed = output(t);
+
+  assert.equal(await run(['probe', id.slice(0, 8), dir, '--task', 'add a user store', '--runs', '2'], { runner: pricedAgent, judge: noBetter }), 0);
+
+  const text = printed();
+  assert.match(text, /judge · \$0\.02: control followed · ablated broke · better: neither/);
+  assert.match(text, /2 of 2 pair\(s\) judged · \$2\.24 in all\nprice of the rule: \+\$0\.10 a run \(\+20%\) · \+3 turns · mean of 2 pairs\n/);
+  assert.match(text, /judge: ritual: the agent obeys it and the result was no better for it\. Drop it, or keep it knowing its price\./);
+  assert.match(text, /control followed 2\/2 · ablated broke 2\/2 · control better 0\/2: wrote userStore\.js/);
+  assert.match(text, /verderer verdict [0-9a-f]{8} ritual --evidence 'probe: control followed 2\/2 .* · price of the rule: \+\$0\.10 a run \(\+20%\) · \+3 turns · mean of 2 pairs \(\.claude\/verderer-probes\//);
+});
+
+test('probe --stale adds the price to its line', async (t) => {
+  const { dir, id } = probeRepo(t);
+  const ledger = loadLedger(dir);
+  ledger.rules[0] = { ...ledger.rules[0], lastVerdict: { result: 'needed', model: 'claude-old', evidence: 'x', ruleId: id }, probe: { task: 'add a user store' } };
+  saveLedger(dir, ledger);
+  const printed = output(t);
+
+  assert.equal(await run(['probe', '--stale', dir, '--runs', '1', '--record'], { runner: pricedAgent, judge: noBetter }), 0);
+
+  assert.match(printed(), /was needed \(judged on claude-old\) · now ritual · 1 of 1 pair\(s\) judged · \$1\.12 · price \+20%/);
+  assert.match(printed(), /  ritual: the agent obeys it/);
+  assert.match(loadLedger(dir).rules[0].lastVerdict.evidence, / · price of the rule: \+\$0\.10 a run \(\+20%\) · \+3 turns · mean of 1 pair \(/);
+});
+
+test('conclude carries the price only for a ritual', (t) => {
+  const dir = ledgerDir(t);
+  const printed = output(t);
+  const price = { pairs: 3, control: { cost: 0.72, turns: 9 }, ablated: { cost: 0.59, turns: 6 }, sameResult: true };
+  const report = (result, cost = price) => ({ rule: rules[1], price: cost, judge: { result, evidence: 'control followed 3/3 · ablated broke 3/3' } });
+  const path = join(dir, '.claude', 'verderer-probes', 'r.json');
+
+  conclude(dir, report('ritual'), path, false);
+  conclude(dir, report('needed'), path, false);
+  conclude(dir, report('ritual', { ...price, sameResult: false }), path, false);
+
+  const [ritual, needed, different] = printed().split('\n').filter((line) => line.includes('verderer verdict'));
+  assert.match(ritual, /ritual --evidence 'probe: control followed 3\/3 · ablated broke 3\/3 · price of the rule: \+\$0\.13 a run \(\+22%\) · \+3 turns · mean of 3 pairs \(\.claude\/verderer-probes\/r\.json\)'$/);
+  assert.doesNotMatch(needed, /price|with the rule/);
+  assert.match(different, / · with the rule: \+\$0\.13 a run \(\+22%\) · \+3 turns · mean of 3 pairs · not a price: the runs delivered different results \(/);
 });
